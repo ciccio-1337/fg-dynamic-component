@@ -483,7 +483,9 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             return;
         }
 
-        if (this.typePolicy()?.requireScopedRegistry === true && this.isUsingGlobalRegistry()) {
+        if (typeof configurationType === 'string'
+            && this.typePolicy()?.requireScopedRegistry === true
+            && this.isUsingGlobalRegistry()) {
             this.logWarning('A scoped registry is required by typePolicy but only the global registry is available.');
             this.clearResolvedComponent(counter);
             return;
@@ -785,6 +787,11 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             return undefined;
         }
 
+        if (this.isUnresolvedExpression(nameAttr, name)) {
+            this.logWarning('Unresolved form control name was ignored.');
+            return undefined;
+        }
+
         if (!this.isSafePath(name)) {
             this.logWarning('Unsafe form control name was ignored.');
             return undefined;
@@ -833,21 +840,20 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         if (!formGroup || !name) {
             this._wiredFormGroup = undefined;
             this._wiredControlName = undefined;
+            this._wiredAllowExistingControls = undefined;
             return;
         }
 
         const path = this.parsePath(name);
         if (!path) {
-            this._wiredFormGroup = undefined;
-            this._wiredControlName = undefined;
+            this.recordRejectedWiring(formGroup, name);
             return;
         }
 
         const parent = this.ensureFormGroupPath(formGroup, path.slice(0, -1));
         if (!parent) {
             this.pruneCreatedFormGroups();
-            this._wiredFormGroup = undefined;
-            this._wiredControlName = undefined;
+            this.recordRejectedWiring(formGroup, name);
             return;
         }
 
@@ -858,16 +864,14 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             if (this.formControlPolicy()?.allowExistingControls !== true) {
                 this.logWarning('A form control with the requested name already exists; reuse is disabled by formControlPolicy.');
                 this.pruneCreatedFormGroups();
-                this._wiredFormGroup = undefined;
-                this._wiredControlName = undefined;
+                this.recordRejectedWiring(formGroup, name);
                 return;
             }
 
             if (!(existing instanceof FormControl)) {
                 this.logWarning('A form control with the requested name already exists and is not a FormControl.');
                 this.pruneCreatedFormGroups();
-                this._wiredFormGroup = undefined;
-                this._wiredControlName = undefined;
+                this.recordRejectedWiring(formGroup, name);
                 return;
             }
 
@@ -886,6 +890,7 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             } catch (error) {
                 this.logError('Error adding form control.', error);
                 this.pruneCreatedFormGroups();
+                this.recordRejectedWiring(formGroup, name);
                 return;
             }
         }
@@ -902,6 +907,17 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         // Synchronizes a standalone FormControl instance to a form control element.
         this.attachFormControlDirective();
         this.bindFormControlValueChanges(name);
+    }
+
+    /**
+     * Records a rejected wiring attempt. Without this, `rewireFormIfNeeded()`
+     * would see a mismatch on every change and destroy/recreate the component
+     * even though the same bind will be rejected again.
+     */
+    private recordRejectedWiring(formGroup: FormGroup, name: string): void {
+        this._wiredFormGroup = formGroup;
+        this._wiredControlName = name;
+        this._wiredAllowExistingControls = this.formControlPolicy()?.allowExistingControls === true;
     }
 
     /**
@@ -1059,7 +1075,7 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             return;
         }
 
-        const nextValue = this.getModelPropertyValue(model, path, MISSING_FORM_VALUE);
+        const nextValue = this.getModelPropertyValue(model, path, MISSING_FORM_VALUE, true);
         if (nextValue === MISSING_FORM_VALUE || this.valuesEqual(nextValue, this._lastSyncedControlValue)) {
             return;
         }
@@ -1193,7 +1209,9 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         const evaluated = this.evaluateExpression(disabledAttr, this.getViewModelValue());
 
         // Do not treat an unevaluated `$vm`/`$event` expression as `true`.
+        // Restore the pre-management state instead of keeping a stale one.
         if (this.isUnresolvedExpression(disabledAttr, evaluated)) {
+            this.restoreManagedDisabledState();
             return;
         }
 
@@ -1726,13 +1744,22 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
     }
 
     /**
-     * Gets the value at path of object. If the resolved value is undefined, the defaultValue is returned in its place.
+     * Gets the value at path of object. Missing paths and accessor properties
+     * return the defaultValue. When `preserveNullish` is true, a stored `null`
+     * or `undefined` at the final segment is returned as-is instead of being
+     * replaced by the default value.
      * Only own properties are read; prototype-chain reads are blocked.
      * @param model The object.
      * @param property The path.
-     * @param defaultValue The resolved value.
+     * @param defaultValue The value returned for a missing path.
+     * @param preserveNullish Whether a stored nullish final value is preserved.
      */
-    private getModelPropertyValue(model: unknown, property: Array<string> | string, defaultValue: unknown): unknown {
+    private getModelPropertyValue(
+        model: unknown,
+        property: Array<string> | string,
+        defaultValue: unknown,
+        preserveNullish = false
+    ): unknown {
         if (model == null) {
             return defaultValue;
         }
@@ -1745,7 +1772,8 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         try {
             let current: unknown = model;
 
-            for (const key of pathArray) {
+            for (let index = 0; index < pathArray.length; index++) {
+                const key = pathArray[index];
                 if (current == null) {
                     return defaultValue;
                 }
@@ -1759,9 +1787,12 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
                     return defaultValue;
                 }
                 current = descriptor.value;
+                if (index === pathArray.length - 1) {
+                    return (preserveNullish || current != null) ? current : defaultValue;
+                }
             }
 
-            return current != null ? current : defaultValue;
+            return (preserveNullish || current != null) ? current : defaultValue;
         } catch {
             return defaultValue;
         }
@@ -1928,7 +1959,13 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
 
                 // An unresolved `$vm`/`$event` expression must not be written as
                 // a literal attribute value (which would be truthy/visible).
+                // Remove a value applied by an earlier configuration instead of
+                // leaving it stale.
                 if (this.isUnresolvedExpression(rawValue, value)) {
+                    if (this._appliedAttributes.has(attributeName)) {
+                        this._renderer.removeAttribute(element, attributeName);
+                        this._appliedAttributes.delete(attributeName);
+                    }
                     continue;
                 }
 
@@ -2030,19 +2067,22 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
 
     private isSafeUrl(value: string): boolean {
         // Browsers ignore control characters and whitespace inside URL schemes.
-        const normalized = value.replace(/[\u0000-\u0020\u007f]/g, '').toLowerCase();
+        const normalized = value.replace(/[\u0000-\u0020\u007f]/g, '');
+        // For special schemes the URL parser treats backslashes like slashes,
+        // so `\\evil.example` and `/\evil.example` are protocol-relative.
+        const authorityNormalized = normalized.replace(/\\/g, '/').toLowerCase();
 
-        if (normalized.length === 0) {
+        if (authorityNormalized.length === 0) {
             return true;
         }
 
         // Protocol-relative URLs inherit the page scheme but can target any
         // origin, so they require the same opt-in as absolute external URLs.
-        if (normalized.startsWith('//')) {
+        if (authorityNormalized.startsWith('//')) {
             return this.allowsExternalUrls();
         }
 
-        const scheme = /^([a-z][a-z0-9+.-]*):/.exec(normalized);
+        const scheme = /^([a-z][a-z0-9+.-]*):/.exec(authorityNormalized);
 
         if (!scheme) {
             // Relative URL, fragment or query string.

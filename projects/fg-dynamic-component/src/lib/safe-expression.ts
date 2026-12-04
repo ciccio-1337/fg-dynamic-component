@@ -31,6 +31,8 @@ const MAX_EVALUATION_STEPS = 20000;
 const MAX_EVALUATION_DEPTH = 80;
 const MAX_STRING_LENGTH = 100000;
 const MAX_REPEAT_COUNT = 10000;
+const MAX_SAFE_VALUE_DEPTH = 32;
+const MAX_SAFE_VALUE_NODES = 100000;
 
 /**
  * A single method capability granted to expressions.
@@ -530,6 +532,73 @@ function assertSafeValue(value: unknown): unknown {
     if (isHostObject(value)) {
         fail('Access to host objects is not allowed.');
     }
+    return value;
+}
+
+/**
+ * Rejects host objects nested in arrays and plain objects. This is used for
+ * the final expression result, which is the value handed to inputs/attributes,
+ * so a host object cannot be smuggled past the top-level check with `slice()`,
+ * `map()` or object/array spread. Only own data descriptors are inspected;
+ * class instances, functions and cycles are not traversed here (direct member
+ * access still goes through `assertSafeValue`).
+ */
+function assertSafeValueDeep(value: unknown): unknown {
+    const seen = new WeakSet<object>();
+    let nodes = 0;
+
+    const visit = (current: unknown, depth: number): void => {
+        if (isHostObject(current)) {
+            fail('Access to host objects is not allowed.');
+        }
+        if (current == null || typeof current !== 'object') {
+            return;
+        }
+        if (depth > MAX_SAFE_VALUE_DEPTH) {
+            fail('Value is nested too deeply.');
+        }
+
+        const object = current as object;
+        if (seen.has(object)) {
+            return;
+        }
+        seen.add(object);
+
+        const isArray = Array.isArray(current);
+        if (isArray && current.length > MAX_SAFE_VALUE_NODES) {
+            fail('Value is too large.');
+        }
+
+        if (!isArray) {
+            const prototype = Object.getPrototypeOf(object);
+            if (prototype !== Object.prototype && prototype !== null) {
+                return;
+            }
+        }
+
+        // Include non-enumerable and symbol keys as well as array extras, so a
+        // host object cannot be hidden on a property that spread/iteration
+        // would normally skip.
+        for (const key of Reflect.ownKeys(object)) {
+            if (isArray && key === 'length') {
+                continue;
+            }
+            const descriptor = Object.getOwnPropertyDescriptor(object, key);
+            if (!descriptor) {
+                continue;
+            }
+            if (!('value' in descriptor)) {
+                fail('Access to accessor properties is not allowed.');
+            }
+            nodes++;
+            if (nodes > MAX_SAFE_VALUE_NODES) {
+                fail('Value is too large.');
+            }
+            visit(descriptor.value, depth + 1);
+        }
+    };
+
+    visit(value, 0);
     return value;
 }
 
@@ -1541,15 +1610,35 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
                     const replacement = args[1];
                     if (typeof search === 'string' && typeof replacement === 'string' && typeof thisArg === 'string') {
                         const sourceLength = thisArg.length;
-                        const matchCount = search.length === 0
-                            ? (fn === String.prototype.replaceAll ? sourceLength + 1 : 1)
-                            : Math.floor(sourceLength / search.length);
-                        const growthPerMatch = replacement.length - search.length;
+                        const matchCount = fn === String.prototype.replaceAll
+                            ? (search.length === 0 ? sourceLength + 1 : Math.floor(sourceLength / search.length))
+                            : 1;
+                        // `$'` and `$`` insert the remaining/previous input per
+                        // match, so the result can grow quadratically. Treat
+                        // them as potentially source-length growth.
+                        const specialExpansion = replacement.includes("$'") || replacement.includes('$`');
+                        const growthPerMatch = specialExpansion
+                            ? sourceLength
+                            : replacement.length - search.length;
 
                         if (growthPerMatch > 0 && sourceLength + matchCount * growthPerMatch > MAX_STRING_LENGTH) {
                             return fail('String replacement is too large.');
                         }
                     }
+                }
+
+                // `replace`/`replaceAll` coerce the callback's return value.
+                // Validate that value before the native method can invoke a
+                // custom `toString`/`valueOf`/`Symbol.toPrimitive` hook.
+                if ((fn === String.prototype.replace || fn === String.prototype.replaceAll)
+                    && typeof args[1] === 'function') {
+                    const replacement = args[1] as (...callbackArgs: unknown[]) => unknown;
+                    args[1] = (...callbackArgs: unknown[]): unknown => {
+                        const value = replacement(...callbackArgs);
+                        assertSafeValueDeep(value);
+                        assertSafeCoercionValue(value, options, false);
+                        return value;
+                    };
                 }
                 if (fn === Array.prototype.join && Array.isArray(thisArg)) {
                     const separator = args[0];
@@ -1774,5 +1863,5 @@ export function evaluateSafeExpression(
         rootVmValues: new WeakSet<object>()
     };
 
-    return assertSafeValue(normalizeOptional(evaluateNode(ast, environment, state, options)));
+    return assertSafeValueDeep(normalizeOptional(evaluateNode(ast, environment, state, options)));
 }

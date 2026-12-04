@@ -162,6 +162,16 @@ describe('evaluateSafeExpression', () => {
     expect(() => evaluateSafeExpression('"x".repeat(60000).concat("y".repeat(60000))', {})).toThrow(FGDynamicExpressionError);
   });
 
+  it('should reject quadratic replaceAll suffix expansion before allocating', () => {
+    const text = 'ab'.repeat(2000);
+    const variables = { $vm: () => ({ text }) };
+
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll("ab", "$\'")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll("ab", "$`")', variables))
+      .toThrow(FGDynamicExpressionError);
+  });
+
   it('should block custom coercion hooks invoked by native methods', () => {
     let called = false;
     const value = {
@@ -182,6 +192,53 @@ describe('evaluateSafeExpression', () => {
     expect(() => evaluateSafeExpression('$vm.items.join("")', { $vm: { items: [new Evil()] } })).toThrow(FGDynamicExpressionError);
     expect(() => evaluateSafeExpression('$vm.items.toLocaleString()', { $vm: { items: [value] } })).toThrow(FGDynamicExpressionError);
     expect(called).toBe(false);
+  });
+
+  it('should block custom coercion hooks returned by replace callbacks', () => {
+    let called = false;
+    const value = {
+      toString(): string {
+        called = true;
+        return 'leaked';
+      }
+    };
+    const variables = { $vm: () => ({ text: 'x', value }) };
+
+    expect(() => evaluateSafeExpression('$vm().text.replace("x", () => $vm().value)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll("x", () => $vm().value)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(called).toBe(false);
+    expect(evaluateSafeExpression('$vm().text.replace("x", () => "y")', variables)).toBe('y');
+  });
+
+  it('should block host objects returned by replace callbacks', () => {
+    const element = document.createElement('div');
+    const variables = { $vm: () => ({ text: 'x', element }) };
+
+    expect(() => evaluateSafeExpression('$vm().text.replace("x", () => $vm().element)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll("x", () => $vm().element)', variables))
+      .toThrow(FGDynamicExpressionError);
+  });
+
+  it('should block host objects nested in returned arrays and objects', () => {
+    const element = document.createElement('div');
+
+    expect(() => evaluateSafeExpression('$vm.list', { $vm: { list: [element] } }))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().list.slice()', { $vm: () => ({ list: [element] }) }))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('({ ...$vm().obj })', { $vm: () => ({ obj: { element } }) }))
+      .toThrow(FGDynamicExpressionError);
+
+    const listWithExtra = [1] as unknown as Array<unknown> & { element?: unknown };
+    listWithExtra.element = element;
+    expect(() => evaluateSafeExpression('$vm.list', { $vm: { list: listWithExtra } }))
+      .toThrow(FGDynamicExpressionError);
+
+    expect(evaluateSafeExpression('({ nested: [1, 2, { ok: true }] })', {}))
+      .toEqual({ nested: [1, 2, { ok: true }] });
   });
 
   it('should not let arrow parameters shadow the $vm capability', () => {

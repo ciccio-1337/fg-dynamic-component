@@ -7,6 +7,7 @@ Create an Angular standalone signals based dynamic components tree through a JSO
 
 | Angular | fg-dynamic-component | NPM package                   |
 | ------- | -------------------- | ----------------------------- |
+| 22.2.3  | 5.0.1                | `fg-dynamic-component@^5.0.1` |
 | 22.2.3  | 5.0.0                | `fg-dynamic-component@^5.0.0` |
 | 22.2.3  | 4.0.0                | `fg-dynamic-component@^4.0.0` |
 | 22.2.3  | 3.0.0                | `fg-dynamic-component@^3.0.0` |

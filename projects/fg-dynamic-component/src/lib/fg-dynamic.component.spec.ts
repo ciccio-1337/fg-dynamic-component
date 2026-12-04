@@ -47,6 +47,19 @@ class TestWithNgContentComponent {}
 })
 class TestAlternateComponent {}
 
+let statefulConstructions = 0;
+
+@Component({
+  selector: 'test-stateful',
+  standalone: true,
+  template: '<div>stateful</div>'
+})
+class TestStatefulComponent {
+  constructor() {
+    statefulConstructions++;
+  }
+}
+
 @Component({
   selector: 'test-signal-output',
   standalone: true,
@@ -487,6 +500,34 @@ describe('FGDynamicComponent', () => {
     expect(host.getAttribute('src')).toBeNull();
   });
 
+  it('should block backslash-prefixed protocol-relative URLs by default', async () => {
+    const variants = [
+      '\\\\evil.example/x',
+      '\\/evil.example/y',
+      '/\\evil.example/z',
+      '\\\\\\evil.example/w',
+      '/\\/evil.example/v',
+      '\\\\/evil.example/u',
+      '\\//evil.example/t'
+    ];
+
+    for (const variant of variants) {
+      fixture.componentRef.setInput('configuration', {
+        type: TestSimpleComponent,
+        attributes: {
+          href: variant,
+          src: variant
+        }
+      } as IFGDynamicItem);
+      await settle(fixture);
+
+      const host: HTMLElement = fixture.nativeElement.querySelector('test-simple');
+      expect(host).not.toBeNull();
+      expect(host.getAttribute('href')).toBeNull();
+      expect(host.getAttribute('src')).toBeNull();
+    }
+  });
+
   it('should allow relative and same-origin URLs without opting in', async () => {
     const sameOrigin = new URL('/docs', document.baseURI).href;
 
@@ -788,6 +829,60 @@ describe('FGDynamicComponent', () => {
     expect((component.viewModel() as any).name).toBe('initial');
   });
 
+  it('should not recreate the component when a pre-existing control is rejected', async () => {
+    statefulConstructions = 0;
+    const formGroup = new FormGroup({ name: new FormControl('initial') });
+
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { name: 'initial' });
+    fixture.componentRef.setInput('configuration', {
+      type: TestStatefulComponent,
+      attributes: { name: 'name' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+    expect(statefulConstructions).toBe(1);
+
+    fixture.componentRef.setInput('viewModel', { name: 'initial', other: 1 });
+    await settle(fixture);
+    expect(statefulConstructions).toBe(1);
+  });
+
+  it('should retry rejected wiring when allowExistingControls is enabled', async () => {
+    const existing = new FormControl('initial');
+    const formGroup = new FormGroup({ name: existing });
+
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { name: 'initial' });
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { name: 'name' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+    expect((component.viewModel() as any).name).toBe('initial');
+
+    fixture.componentRef.setInput('formControlPolicy', { allowExistingControls: true });
+    await settle(fixture);
+
+    existing.setValue('changed-outside');
+    await settle(fixture);
+    expect((component.viewModel() as any).name).toBe('changed-outside');
+  });
+
+  it('should ignore an unresolved event expression as a control name', async () => {
+    const formGroup = new FormGroup({});
+
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', {});
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { name: '$event.field' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    expect(formGroup.get('$event')).toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('simple');
+  });
+
   it('should enforce allowedControlNames', async () => {
     const formGroup = new FormGroup({});
     fixture.componentRef.setInput('formGroup', formGroup);
@@ -891,6 +986,33 @@ describe('FGDynamicComponent', () => {
     await settle(fixture);
     expect(cva.value).toBe('programmatic');
     expect((component.viewModel() as any).name).toBe('programmatic');
+  });
+
+  it('should synchronize stored null and undefined into the form control', async () => {
+    const formGroup = new FormGroup({});
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { name: 'first' });
+    fixture.componentRef.setInput('configuration', {
+      type: TestCvaComponent,
+      attributes: { name: 'name' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const control = formGroup.get('name') as unknown as FormControl;
+    expect(control.value).toBe('first');
+
+    // A missing path must not clear the control.
+    fixture.componentRef.setInput('viewModel', {});
+    await settle(fixture);
+    expect(control.value).toBe('first');
+
+    fixture.componentRef.setInput('viewModel', { name: null });
+    await settle(fixture);
+    expect(control.value).toBeNull();
+
+    fixture.componentRef.setInput('viewModel', { name: undefined });
+    await settle(fixture);
+    expect(control.value).toBeUndefined();
   });
 
   it('should preserve functions and non-plain objects when updating the view model', async () => {
@@ -997,6 +1119,14 @@ describe('FGDynamicComponent', () => {
     scoped.register('GlobalSimple', TestSimpleComponent);
     fixture.componentRef.setInput('registry', scoped);
     await settle(fixture);
+    expect(fixture.nativeElement.textContent).toContain('simple');
+  });
+
+  it('should allow direct component types with requireScopedRegistry', async () => {
+    fixture.componentRef.setInput('typePolicy', { requireScopedRegistry: true });
+    fixture.componentRef.setInput('configuration', { type: TestSimpleComponent } as IFGDynamicItem);
+    await settle(fixture);
+
     expect(fixture.nativeElement.textContent).toContain('simple');
   });
 
@@ -1147,6 +1277,25 @@ describe('FGDynamicComponent', () => {
     expect(host.getAttribute('id')).toBeNull();
   });
 
+  it('should remove an attribute when its expression becomes unresolved', async () => {
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { title: 'title' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const host: HTMLElement = fixture.nativeElement.querySelector('test-simple');
+    expect(host.getAttribute('title')).toBe('title');
+
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { title: '$event.title' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    expect(host.getAttribute('title')).toBeNull();
+  });
+
   it('should re-enable a control when the disabled key is deleted', async () => {
     const formGroup = new FormGroup({});
     fixture.componentRef.setInput('formGroup', formGroup);
@@ -1161,6 +1310,25 @@ describe('FGDynamicComponent', () => {
     fixture.componentRef.setInput('configuration', {
       type: TestSimpleComponent,
       attributes: { name: 'name' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+    expect((formGroup.get('name') as unknown as FormControl).disabled).toBe(false);
+  });
+
+  it('should restore the previous disabled state when the disabled expression is unresolved', async () => {
+    const formGroup = new FormGroup({});
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { name: 'test' });
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { name: 'name', disabled: true }
+    } as IFGDynamicItem);
+    await settle(fixture);
+    expect((formGroup.get('name') as unknown as FormControl).disabled).toBe(true);
+
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { name: 'name', disabled: '$event.disabled' }
     } as IFGDynamicItem);
     await settle(fixture);
     expect((formGroup.get('name') as unknown as FormControl).disabled).toBe(false);
