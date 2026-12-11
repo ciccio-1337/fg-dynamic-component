@@ -172,6 +172,30 @@ describe('evaluateSafeExpression', () => {
       .toThrow(FGDynamicExpressionError);
   });
 
+  it('should reject quadratic regular-expression replace expansion before allocating', () => {
+    const text = 'a'.repeat(400);
+    const variables = { $vm: () => ({ text, globalRe: /a/g }) };
+
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll($vm().globalRe, "$\'")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replace($vm().globalRe, "$`")', variables))
+      .toThrow(FGDynamicExpressionError);
+
+    // A single-shot regex expands by at most the source length per match.
+    const longText = 'a'.repeat(60000);
+    expect(() => evaluateSafeExpression('$vm().text.replace($vm().re, "$`")', {
+      $vm: () => ({ text: longText, re: /^a/ })
+    })).toThrow(FGDynamicExpressionError);
+
+    // Short sources and literal regex replacements still evaluate normally.
+    expect(evaluateSafeExpression('$vm().text.replace($vm().re, "$\'")', {
+      $vm: () => ({ text: 'abc', re: /b/ })
+    })).toBe('acc');
+    expect(evaluateSafeExpression('$vm().text.replace($vm().re, "-")', {
+      $vm: () => ({ text: 'a'.repeat(60000), re: /a/g })
+    })).toHaveLength(60000);
+  });
+
   it('should block custom coercion hooks invoked by native methods', () => {
     let called = false;
     const value = {
@@ -239,6 +263,40 @@ describe('evaluateSafeExpression', () => {
 
     expect(evaluateSafeExpression('({ nested: [1, 2, { ok: true }] })', {}))
       .toEqual({ nested: [1, 2, { ok: true }] });
+  });
+
+  it('should allow accessor properties on returned plain objects without invoking them', () => {
+    const getter = vi.fn(() => 'computed');
+    const model: Record<string, unknown> = { plain: 1 };
+    Object.defineProperty(model, 'computed', { get: getter, enumerable: true, configurable: true });
+
+    expect(evaluateSafeExpression('$vm()', { $vm: () => model })).toBe(model);
+    expect(evaluateSafeExpression('$vm.nested.items', {
+      $vm: { nested: { items: [model] } }
+    })).toEqual([model]);
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('should still reject host objects on data properties next to accessors', () => {
+    const getter = vi.fn(() => 'computed');
+    const model: Record<string, unknown> = { element: document.createElement('div') };
+    Object.defineProperty(model, 'computed', { get: getter, enumerable: true, configurable: true });
+
+    expect(() => evaluateSafeExpression('$vm()', { $vm: () => model })).toThrow(FGDynamicExpressionError);
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('should bound the depth and size of returned values', () => {
+    let deep: Record<string, unknown> = { value: 1 };
+    for (let index = 0; index < 33; index++) {
+      deep = { child: deep };
+    }
+    expect(() => evaluateSafeExpression('$vm.deep', { $vm: { deep } })).toThrow(FGDynamicExpressionError);
+
+    expect(() => evaluateSafeExpression('$vm.list', { $vm: { list: new Array(100001).fill(0) } }))
+      .toThrow(FGDynamicExpressionError);
+    expect(evaluateSafeExpression('$vm.list', { $vm: { list: new Array(100000).fill(0) } }))
+      .toHaveLength(100000);
   });
 
   it('should not let arrow parameters shadow the $vm capability', () => {

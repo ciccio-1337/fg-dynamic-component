@@ -7,6 +7,7 @@ Create an Angular standalone signals based dynamic components tree through a JSO
 
 | Angular | fg-dynamic-component | NPM package                   |
 | ------- | -------------------- | ----------------------------- |
+| 22.2.3  | 5.0.2                | `fg-dynamic-component@^5.0.2` |
 | 22.2.3  | 5.0.1                | `fg-dynamic-component@^5.0.1` |
 | 22.2.3  | 5.0.0                | `fg-dynamic-component@^5.0.0` |
 | 22.2.3  | 4.0.0                | `fg-dynamic-component@^4.0.0` |
@@ -345,7 +346,9 @@ class MyComponent {
 > by this component are removed on destroy; reused controls are left intact.
 > Use `[formControlPolicy]="{ allowedControlNames: ['data.firstName'] }"` to
 > restrict which control names a configuration may bind. Changing the form group
-> or the evaluated control name rebinds the control automatically.
+> or the evaluated control name rebinds the control automatically. A bind
+> rejected because of an existing control or group is retried on a later change
+> once that exact control/group is removed or replaced.
 
 ## Security
 
@@ -371,6 +374,11 @@ In particular globals (`window`, `fetch`, …), DOM host objects (`$event`,
 `prototype`, `constructor`, `caller`, `callee`, `arguments`, `call`, `apply` or
 `bind` are rejected. Expressions are also limited in size, token count, nesting
 depth and evaluation steps.
+
+Expression results are validated too: host objects nested in returned arrays or
+plain objects are rejected, accessor properties on returned objects are skipped
+without being invoked, and a result is limited to 32 levels of nesting and
+100 000 properties.
 
 A value that contains neither `$vm` nor `$event` is used as a plain literal.
 
@@ -413,7 +421,9 @@ arguments, so native string/array methods cannot be used to invoke host code.
 A direct `type` may be an Angular component class or a registry name. Promise and
 function loaders execute host code and are rejected by default; opt in with
 `[typePolicy]="{ allowFunctionTypes: true }"`. `requireScopedRegistry` prevents an
-untrusted configuration from falling back to the global registry.
+untrusted configuration from falling back to the global registry; it applies to
+registry names only, because direct component classes and loaders do not resolve
+through a registry.
 
 ### Other hardening
 
@@ -430,8 +440,9 @@ untrusted configuration from falling back to the global registry.
 - Configuration trees are limited in depth, total node count and
   `inputs`/`outputs`/`attributes` key count/length. Repeated references and cycles
   are rejected before rendering.
-- Native string builders (`repeat`, `padStart`, `padEnd`, `join`) are bounded to
-  avoid memory/CPU exhaustion.
+- Native string builders (`repeat`, `padStart`, `padEnd`, `join`, and
+  `replace`/`replaceAll` with `$'`/`` $` `` expansion, including `RegExp`
+  searches) are bounded to avoid memory/CPU exhaustion.
 - The component registry uses a `Map` and never resolves inherited properties
   (`constructor`, `__proto__`, …). Prefer a scoped registry for untrusted
   configurations.

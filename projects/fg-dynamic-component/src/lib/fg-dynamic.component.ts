@@ -23,6 +23,17 @@ export interface IFGDynamicItem {
     items?: IFGDynamicItem[];
 }
 
+/** Existing control that blocked a form wiring attempt. */
+interface IFGWireBlocker {
+    /** Segments that lead from the root `FormGroup` to the blocking control. */
+    path: string[];
+    /** Identity of the blocking control, so a replacement can be detected. */
+    control: AbstractControl;
+}
+
+/** Outcome of resolving (and creating) the nested groups of a dotted name. */
+type FGWireGroupPath = { group: FormGroup } | { blocker: AbstractControl; segmentIndex: number };
+
 /**
  * Controls what expressions may do. By default expressions are read-only and
  * can only call native built-ins and `$vm()`; custom view-model methods and
@@ -280,6 +291,8 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
     private _wiredControlName?: string;
     /** `allowExistingControls` value used for the active wiring. */
     private _wiredAllowExistingControls?: boolean;
+    /** Existing control that blocked the last wiring attempt, if any. */
+    private _wiredBlocker?: IFGWireBlocker;
     /** Last value written to the control, used to avoid feedback loops when syncing the model. */
     private _hasSyncedControlValue = false;
     private _lastSyncedControlValue: unknown;
@@ -808,7 +821,8 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
 
     /**
      * Recreates the dynamic component when the `formGroup`, the evaluated
-     * control name or the availability of the view model changed.
+     * control name or the availability of the view model changed, or when the
+     * control/group that blocked a previous wiring attempt was replaced.
      */
     private rewireFormIfNeeded(): void {
         if (!this._componentRef) {
@@ -823,9 +837,38 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         const policyChanged = desiredGroup !== undefined
             && this._wiredAllowExistingControls !== allowExistingControls;
 
-        if (this._wiredFormGroup !== desiredGroup || this._wiredControlName !== controlName || policyChanged) {
+        // A rejected wiring is retried once the control or group that blocked
+        // it is removed/replaced. The recorded blocker is compared by identity,
+        // so an unchanged blocker keeps the component stable (no recreate loop).
+        const blockerCleared = desiredGroup !== undefined
+            && this._formControl === undefined
+            && this._wiredBlocker !== undefined
+            && this.getExistingControl(desiredGroup, this._wiredBlocker.path) !== this._wiredBlocker.control;
+
+        if (this._wiredFormGroup !== desiredGroup || this._wiredControlName !== controlName || policyChanged || blockerCleared) {
             this.cleanup();
         }
+    }
+
+    /**
+     * Resolves an existing control/group from the root group, following only
+     * own `FormGroup` segments. Returns `undefined` when any segment is missing
+     * or is not a `FormGroup`.
+     */
+    private getExistingControl(root: FormGroup, path: string[]): AbstractControl | undefined {
+        let current: AbstractControl | undefined = root;
+
+        for (const segment of path) {
+            if (!(current instanceof FormGroup)) {
+                return undefined;
+            }
+            current = current.get(segment) ?? undefined;
+            if (current === undefined) {
+                return undefined;
+            }
+        }
+
+        return current;
     }
 
     /**
@@ -841,6 +884,7 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             this._wiredFormGroup = undefined;
             this._wiredControlName = undefined;
             this._wiredAllowExistingControls = undefined;
+            this._wiredBlocker = undefined;
             return;
         }
 
@@ -850,13 +894,23 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             return;
         }
 
-        const parent = this.ensureFormGroupPath(formGroup, path.slice(0, -1));
-        if (!parent) {
+        const ensured = this.ensureFormGroupPath(formGroup, path.slice(0, -1));
+        if (!ensured) {
             this.pruneCreatedFormGroups();
             this.recordRejectedWiring(formGroup, name);
             return;
         }
+        if ('blocker' in ensured) {
+            this.recordRejectedWiring(
+                formGroup,
+                name,
+                path.slice(0, ensured.segmentIndex + 1),
+                ensured.blocker
+            );
+            return;
+        }
 
+        const parent = ensured.group;
         const key = path[path.length - 1];
         const existing = parent.get(key);
 
@@ -864,14 +918,14 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
             if (this.formControlPolicy()?.allowExistingControls !== true) {
                 this.logWarning('A form control with the requested name already exists; reuse is disabled by formControlPolicy.');
                 this.pruneCreatedFormGroups();
-                this.recordRejectedWiring(formGroup, name);
+                this.recordRejectedWiring(formGroup, name, path, existing);
                 return;
             }
 
             if (!(existing instanceof FormControl)) {
                 this.logWarning('A form control with the requested name already exists and is not a FormControl.');
                 this.pruneCreatedFormGroups();
-                this.recordRejectedWiring(formGroup, name);
+                this.recordRejectedWiring(formGroup, name, path, existing);
                 return;
             }
 
@@ -900,6 +954,7 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         this._wiredFormGroup = formGroup;
         this._wiredControlName = name;
         this._wiredAllowExistingControls = this.formControlPolicy()?.allowExistingControls === true;
+        this._wiredBlocker = undefined;
         this._disabledBeforeManagement = this._formControl.disabled;
         this._lastSyncedControlValue = this._formControl.value;
         this._hasSyncedControlValue = true;
@@ -913,21 +968,35 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
      * Records a rejected wiring attempt. Without this, `rewireFormIfNeeded()`
      * would see a mismatch on every change and destroy/recreate the component
      * even though the same bind will be rejected again.
+     *
+     * When the rejection is caused by an existing control or nested group, the
+     * blocker is recorded too, so the wiring is retried once that exact control
+     * is replaced or removed.
      */
-    private recordRejectedWiring(formGroup: FormGroup, name: string): void {
+    private recordRejectedWiring(
+        formGroup: FormGroup,
+        name: string,
+        blockerPath?: string[],
+        blockerControl?: AbstractControl
+    ): void {
         this._wiredFormGroup = formGroup;
         this._wiredControlName = name;
         this._wiredAllowExistingControls = this.formControlPolicy()?.allowExistingControls === true;
+        this._wiredBlocker = blockerPath && blockerControl
+            ? { path: blockerPath, control: blockerControl }
+            : undefined;
     }
 
     /**
      * Walks/creates the nested `FormGroup`s required by a dotted control path.
      * Created groups are tracked so they can be removed again on cleanup.
+     * Returns the resolved group, the existing control/group that blocks the
+     * bind, or `null` when a group could not be created.
      */
-    private ensureFormGroupPath(root: FormGroup, segments: string[]): FormGroup | null {
+    private ensureFormGroupPath(root: FormGroup, segments: string[]): FGWireGroupPath | null {
         let current = root;
 
-        for (const segment of segments) {
+        for (const [index, segment] of segments.entries()) {
             const existing = current.get(segment);
 
             if (existing == null) {
@@ -945,17 +1014,17 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
                 if (this.formControlPolicy()?.allowExistingControls !== true) {
                     this.logWarning(`Cannot reuse existing nested form group "${segment}" because formControlPolicy disables it.`);
                     this.pruneCreatedFormGroups();
-                    return null;
+                    return { blocker: existing, segmentIndex: index };
                 }
                 current = existing;
             } else {
                 this.logWarning(`Cannot create nested form group "${segment}" because a different control already exists.`);
                 this.pruneCreatedFormGroups();
-                return null;
+                return { blocker: existing, segmentIndex: index };
             }
         }
 
-        return current;
+        return { group: current };
     }
 
     /**
@@ -2324,6 +2393,7 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         this._wiredFormGroup = undefined;
         this._wiredControlName = undefined;
         this._wiredAllowExistingControls = undefined;
+        this._wiredBlocker = undefined;
         this._hasSyncedControlValue = false;
         this._lastSyncedControlValue = undefined;
         this._managedValidatorFns = [];

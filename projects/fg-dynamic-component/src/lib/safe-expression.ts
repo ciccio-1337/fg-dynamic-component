@@ -528,6 +528,26 @@ function isInterpreterFunction(value: unknown): value is Function {
     return typeof value === 'function' && INTERPRETER_FUNCTIONS.has(value);
 }
 
+/**
+ * Classifies a `replace`/`replaceAll` search argument as a global regular
+ * expression. The built-in `global` getter requires the RegExp internal slots,
+ * so a shadowed own property or a plain object cannot claim to be a RegExp.
+ * Returns `null` when `search` is not a RegExp.
+ */
+function isGlobalRegExpSearch(search: unknown): boolean | null {
+    const globalGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, 'global')?.get;
+
+    if (!globalGetter) {
+        return null;
+    }
+
+    try {
+        return globalGetter.call(search) === true;
+    } catch {
+        return null;
+    }
+}
+
 function assertSafeValue(value: unknown): unknown {
     if (isHostObject(value)) {
         fail('Access to host objects is not allowed.');
@@ -540,8 +560,9 @@ function assertSafeValue(value: unknown): unknown {
  * the final expression result, which is the value handed to inputs/attributes,
  * so a host object cannot be smuggled past the top-level check with `slice()`,
  * `map()` or object/array spread. Only own data descriptors are inspected;
- * class instances, functions and cycles are not traversed here (direct member
- * access still goes through `assertSafeValue`).
+ * accessor properties are skipped without being invoked, and class instances,
+ * functions and repeated references are not traversed (direct member access
+ * still goes through `assertSafeValue`).
  */
 function assertSafeValueDeep(value: unknown): unknown {
     const seen = new WeakSet<object>();
@@ -588,7 +609,11 @@ function assertSafeValueDeep(value: unknown): unknown {
                 continue;
             }
             if (!('value' in descriptor)) {
-                fail('Access to accessor properties is not allowed.');
+                // Accessors are never invoked by the deep walk, and member
+                // access through the interpreter refuses to read them, so a
+                // getter-backed value cannot reach a consumer through an
+                // expression. Skip it instead of rejecting the whole result.
+                continue;
             }
             nodes++;
             if (nodes > MAX_SAFE_VALUE_NODES) {
@@ -1608,21 +1633,38 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
                 if (fn === String.prototype.replace || fn === String.prototype.replaceAll) {
                     const search = args[0];
                     const replacement = args[1];
-                    if (typeof search === 'string' && typeof replacement === 'string' && typeof thisArg === 'string') {
-                        const sourceLength = thisArg.length;
-                        const matchCount = fn === String.prototype.replaceAll
-                            ? (search.length === 0 ? sourceLength + 1 : Math.floor(sourceLength / search.length))
-                            : 1;
-                        // `$'` and `$`` insert the remaining/previous input per
-                        // match, so the result can grow quadratically. Treat
-                        // them as potentially source-length growth.
-                        const specialExpansion = replacement.includes("$'") || replacement.includes('$`');
-                        const growthPerMatch = specialExpansion
-                            ? sourceLength
-                            : replacement.length - search.length;
 
-                        if (growthPerMatch > 0 && sourceLength + matchCount * growthPerMatch > MAX_STRING_LENGTH) {
-                            return fail('String replacement is too large.');
+                    if (typeof thisArg === 'string' && typeof replacement === 'string') {
+                        const sourceLength = thisArg.length;
+                        // `$'` and `$`` insert the remaining/previous input per
+                        // match, so the result can grow quadratically when the
+                        // search can match more than once.
+                        const specialExpansion = replacement.includes("$'") || replacement.includes('$`');
+
+                        if (typeof search === 'string') {
+                            const matchCount = fn === String.prototype.replaceAll
+                                ? (search.length === 0 ? sourceLength + 1 : Math.floor(sourceLength / search.length))
+                                : 1;
+                            const growthPerMatch = specialExpansion
+                                ? sourceLength
+                                : replacement.length - search.length;
+
+                            if (growthPerMatch > 0 && sourceLength + matchCount * growthPerMatch > MAX_STRING_LENGTH) {
+                                return fail('String replacement is too large.');
+                            }
+                        } else if (specialExpansion) {
+                            // A RegExp search repeats only when it is global,
+                            // and the real match count is unknown until it
+                            // runs, so bound it by the source length. Other
+                            // replacement patterns are at most linear and are
+                            // covered by the post-call result-size check.
+                            const global = isGlobalRegExpSearch(search);
+                            if (global !== null) {
+                                const matchCount = global ? sourceLength + 1 : 1;
+                                if (sourceLength + matchCount * sourceLength > MAX_STRING_LENGTH) {
+                                    return fail('String replacement is too large.');
+                                }
+                            }
                         }
                     }
                 }
