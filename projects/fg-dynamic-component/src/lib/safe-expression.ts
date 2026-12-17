@@ -548,6 +548,41 @@ function isGlobalRegExpSearch(search: unknown): boolean | null {
     }
 }
 
+/**
+ * Upper bound for the string produced by one `replace`/`replaceAll`
+ * replacement. Literal characters count once; every `$` substitution token
+ * (`$&`, `$'`, `` $` ``, `$n`, `$<name>`) can insert up to the whole source.
+ */
+function maxExpandedReplacementLength(replacement: string, sourceLength: number): number {
+    let length = 0;
+
+    for (let index = 0; index < replacement.length; index++) {
+        const character = replacement[index];
+        if (character !== '$') {
+            length++;
+            continue;
+        }
+
+        const next = replacement[index + 1];
+        if (next === '$') {
+            // `$$` inserts a single literal `$`.
+            length++;
+            index++;
+            continue;
+        }
+        if (next === '&' || next === "'" || next === '`' || next === '<'
+            || (next !== undefined && next >= '0' && next <= '9')) {
+            length += sourceLength;
+            index++;
+            continue;
+        }
+
+        length++;
+    }
+
+    return length;
+}
+
 function assertSafeValue(value: unknown): unknown {
     if (isHostObject(value)) {
         fail('Access to host objects is not allowed.');
@@ -1636,34 +1671,38 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
 
                     if (typeof thisArg === 'string' && typeof replacement === 'string') {
                         const sourceLength = thisArg.length;
-                        // `$'` and `$`` insert the remaining/previous input per
-                        // match, so the result can grow quadratically when the
-                        // search can match more than once.
-                        const specialExpansion = replacement.includes("$'") || replacement.includes('$`');
+                        const maxReplacementLength = maxExpandedReplacementLength(replacement, sourceLength);
+                        const regexGlobal = isGlobalRegExpSearch(search);
 
-                        if (typeof search === 'string') {
-                            const matchCount = fn === String.prototype.replaceAll
-                                ? (search.length === 0 ? sourceLength + 1 : Math.floor(sourceLength / search.length))
-                                : 1;
-                            const growthPerMatch = specialExpansion
-                                ? sourceLength
-                                : replacement.length - search.length;
-
+                        if (regexGlobal !== null) {
+                            // A global RegExp can match at most once per
+                            // position (including empty matches); a non-global
+                            // one matches at most once. The real match count is
+                            // unknown until it runs, so bound it by the source
+                            // length.
+                            const matchCount = regexGlobal ? sourceLength + 1 : 1;
+                            const growthPerMatch = Math.max(0, maxReplacementLength - 1);
                             if (growthPerMatch > 0 && sourceLength + matchCount * growthPerMatch > MAX_STRING_LENGTH) {
                                 return fail('String replacement is too large.');
                             }
-                        } else if (specialExpansion) {
-                            // A RegExp search repeats only when it is global,
-                            // and the real match count is unknown until it
-                            // runs, so bound it by the source length. Other
-                            // replacement patterns are at most linear and are
-                            // covered by the post-call result-size check.
-                            const global = isGlobalRegExpSearch(search);
-                            if (global !== null) {
-                                const matchCount = global ? sourceLength + 1 : 1;
-                                if (sourceLength + matchCount * sourceLength > MAX_STRING_LENGTH) {
-                                    return fail('String replacement is too large.');
-                                }
+                        } else {
+                            // Non-RegExp searches are coerced to strings by the
+                            // native methods. Use the exact length for string
+                            // searches and a conservative bound for other
+                            // values (objects/symbols may coerce to anything,
+                            // including the empty string).
+                            const searchLength = typeof search === 'string'
+                                ? search.length
+                                : (search !== null && (typeof search === 'object' || typeof search === 'function' || typeof search === 'symbol')
+                                    ? 0
+                                    : 1);
+                            const matchCount = fn === String.prototype.replaceAll
+                                ? (searchLength === 0 ? sourceLength + 1 : Math.floor(sourceLength / searchLength))
+                                : 1;
+                            const growthPerMatch = maxReplacementLength - searchLength;
+
+                            if (growthPerMatch > 0 && sourceLength + matchCount * growthPerMatch > MAX_STRING_LENGTH) {
+                                return fail('String replacement is too large.');
                             }
                         }
                     }

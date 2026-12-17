@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ComponentRef, ElementRef, Injector, InputSignal, ModelSignal, OnChanges, OnDestroy, Renderer2, Signal, SimpleChanges, Type, ViewContainerRef, computed, inject, input, isDevMode, model, viewChild, viewChildren } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ComponentRef, DoCheck, ElementRef, Injector, InputSignal, ModelSignal, OnChanges, OnDestroy, Renderer2, Signal, SimpleChanges, Type, ViewContainerRef, computed, inject, input, isDevMode, model, viewChild, viewChildren } from '@angular/core';
 import { AbstractControl, ControlValueAccessor, FormControl, FormControlDirective, FormGroup, NG_VALUE_ACCESSOR, NgControl, ValidationErrors, ValidatorFn, Validators } from '@angular/forms';
 import { Subscription } from 'rxjs';
 import { evaluateSafeExpression, type FGDynamicAllowedMethod } from './safe-expression';
@@ -216,7 +216,7 @@ export class FGDynamicService {
 	standalone: true,
 	styles: [`:host { display: contents; }`]
 })
-export class FGDynamicComponent implements OnChanges, OnDestroy {
+export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
 	configuration: InputSignal<IFGDynamicItem> = input.required<IFGDynamicItem>();
 	viewModel: ModelSignal<unknown> = model<unknown>();
 	formGroup: InputSignal<FormGroup> = input<FormGroup>();
@@ -275,6 +275,7 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
     private _component?: Type<unknown>;
     private _injector: Injector = inject(Injector);
     private _ngOnChangesCounter = 0;
+    private _retryFromBlockerPending = false;
     private _destroyed = false;
     private _lastProjectedItemsSignature?: string;
 
@@ -304,6 +305,28 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
     private _appliedAttributes = new Set<string>();
     /** Input names currently set on the dynamic component. */
     private _appliedInputs = new Set<string>();
+
+    /**
+     * Removing/replacing the control that blocked a form wiring attempt does
+     * not change any component input, so `ngOnChanges` will not run on its own.
+     * Re-check the recorded blocker on every change detection pass and schedule
+     * the normal update flow when it is gone.
+     */
+    ngDoCheck(): void {
+        if (this._destroyed || this._retryFromBlockerPending || !this._componentRef
+            || this._wiredBlocker === undefined || this._formControl !== undefined) {
+            return;
+        }
+
+        const formGroup = this.formGroup();
+        const controlName = this.resolveFormControlName();
+        const desiredGroup = formGroup && controlName ? formGroup : undefined;
+
+        if (this.isWiringBlockerCleared(desiredGroup)) {
+            this._retryFromBlockerPending = true;
+            void this.ngOnChanges();
+        }
+    }
 
     /**
      * A callback method that is invoked immediately after the default change
@@ -381,6 +404,8 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
                 this.logError('Error during component initialization.', error);
                 this.clearResolvedComponent(counter);
             }
+        } finally {
+            this._retryFromBlockerPending = false;
         }
     }
 
@@ -840,14 +865,19 @@ export class FGDynamicComponent implements OnChanges, OnDestroy {
         // A rejected wiring is retried once the control or group that blocked
         // it is removed/replaced. The recorded blocker is compared by identity,
         // so an unchanged blocker keeps the component stable (no recreate loop).
-        const blockerCleared = desiredGroup !== undefined
-            && this._formControl === undefined
-            && this._wiredBlocker !== undefined
-            && this.getExistingControl(desiredGroup, this._wiredBlocker.path) !== this._wiredBlocker.control;
+        const blockerCleared = this.isWiringBlockerCleared(desiredGroup);
 
         if (this._wiredFormGroup !== desiredGroup || this._wiredControlName !== controlName || policyChanged || blockerCleared) {
             this.cleanup();
         }
+    }
+
+    /** True when the control/group that blocked the last wiring attempt is gone or replaced. */
+    private isWiringBlockerCleared(desiredGroup: FormGroup | undefined): boolean {
+        return desiredGroup !== undefined
+            && this._formControl === undefined
+            && this._wiredBlocker !== undefined
+            && this.getExistingControl(desiredGroup, this._wiredBlocker.path) !== this._wiredBlocker.control;
     }
 
     /**

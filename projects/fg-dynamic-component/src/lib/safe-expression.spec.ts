@@ -196,6 +196,31 @@ describe('evaluateSafeExpression', () => {
     })).toHaveLength(60000);
   });
 
+  it('should bound coerced and expanded replace arguments before allocating', () => {
+    const variables = {
+      $vm: () => ({
+        ones: '1'.repeat(10000),
+        text: 'a'.repeat(10000),
+        shortText: 'a'.repeat(100),
+        globalRe: /a/g
+      })
+    };
+
+    // Non-string searches are coerced by the native methods, so they must not skip the bound.
+    expect(() => evaluateSafeExpression('$vm().ones.replaceAll(1, "$\'")', variables))
+      .toThrow(FGDynamicExpressionError);
+
+    // Non-special RegExp replacements still grow linearly with long replacement strings.
+    expect(() => evaluateSafeExpression('$vm().text.replace($vm().globalRe, "xy".repeat(10000))', variables))
+      .toThrow(FGDynamicExpressionError);
+
+    // Repeated expansion tokens and long literals next to an expansion token.
+    expect(() => evaluateSafeExpression('$vm().shortText.replaceAll("a", "$\'".repeat(10000))', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().shortText.replace($vm().globalRe, "$\'" + "x".repeat(10000))', variables))
+      .toThrow(FGDynamicExpressionError);
+  });
+
   it('should block custom coercion hooks invoked by native methods', () => {
     let called = false;
     const value = {

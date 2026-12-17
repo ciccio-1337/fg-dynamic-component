@@ -896,6 +896,28 @@ describe('FGDynamicComponent', () => {
     expect((control as FormControl).value).toBe('host');
   });
 
+  it('should retry rejected wiring after blocker removal without an input change', async () => {
+    statefulConstructions = 0;
+    const formGroup = new FormGroup({ name: new FormControl('host') });
+
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { name: 'host' });
+    fixture.componentRef.setInput('configuration', {
+      type: TestStatefulComponent,
+      attributes: { name: 'name' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+    expect(statefulConstructions).toBe(1);
+
+    formGroup.removeControl('name');
+    await settle(fixture);
+
+    const control = formGroup.get('name');
+    expect(control).toBeInstanceOf(FormControl);
+    expect((control as FormControl).value).toBe('host');
+    expect(statefulConstructions).toBe(2);
+  });
+
   it('should retry rejected dotted wiring once the conflicting control is removed', async () => {
     const formGroup = new FormGroup({ data: new FormControl('flat') });
 
