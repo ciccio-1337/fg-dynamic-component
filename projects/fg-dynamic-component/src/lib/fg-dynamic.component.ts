@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ComponentRef, DoCheck, ElementRef, Injector, InputSignal, ModelSignal, OnChanges, OnDestroy, Renderer2, Signal, SimpleChanges, Type, ViewContainerRef, computed, inject, input, isDevMode, model, viewChild, viewChildren } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, ComponentRef, DoCheck, ElementRef, Injector, InputSignal, ModelSignal, OnChanges, OnDestroy, Renderer2, Signal, SimpleChanges, Type, ViewContainerRef, computed, inject, input, isDevMode, model, viewChild, viewChildren } from '@angular/core';
 import { AbstractControl, ControlValueAccessor, FormControl, FormControlDirective, FormGroup, NG_VALUE_ACCESSOR, NgControl, ValidationErrors, ValidatorFn, Validators } from '@angular/forms';
 import { Subscription } from 'rxjs';
 import { evaluateSafeExpression, type FGDynamicAllowedMethod } from './safe-expression';
@@ -274,7 +274,9 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
     private _managedValidatorFns: ValidatorFn[] = [];
     private _component?: Type<unknown>;
     private _injector: Injector = inject(Injector);
+    private _changeDetectorRef: ChangeDetectorRef = inject(ChangeDetectorRef);
     private _ngOnChangesCounter = 0;
+    private _blockerChangeSubscription?: Subscription;
     private _retryFromBlockerPending = false;
     private _destroyed = false;
     private _lastProjectedItemsSignature?: string;
@@ -892,7 +894,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
             if (!(current instanceof FormGroup)) {
                 return undefined;
             }
-            current = current.get(segment) ?? undefined;
+            current = this.getLiteralControl(current, segment);
             if (current === undefined) {
                 return undefined;
             }
@@ -902,9 +904,37 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
     }
 
     /**
+     * Own literal control lookup. `FormGroup.get(name)` splits string paths on
+     * dots, so bracket segments such as `a['b.c']` must be looked up directly.
+     */
+    private getLiteralControl(group: FormGroup, key: string): AbstractControl | undefined {
+        return Object.hasOwn(group.controls, key) ? group.controls[key] ?? undefined : undefined;
+    }
+
+    /** Marks the component dirty when the FormGroup that blocked wiring changes. */
+    private watchBlockerChanges(formGroup: FormGroup): void {
+        this.clearBlockerWatcher();
+        this._blockerChangeSubscription = formGroup.valueChanges.subscribe((): void => {
+            this._changeDetectorRef.markForCheck();
+        });
+    }
+
+    private clearBlockerWatcher(): void {
+        if (this._blockerChangeSubscription) {
+            try {
+                this._blockerChangeSubscription.unsubscribe();
+            } catch (e) {
+                // Ignore
+            }
+        }
+        this._blockerChangeSubscription = undefined;
+    }
+
+    /**
      * Constructs (or reuses) the form control and attaches it to the rendered
      * component. Dotted names are represented as nested `FormGroup`s so that
-     * `formGroup.get('data.firstName')` works and no key contains a dot.
+     * `formGroup.get('data.firstName')` works; bracket segments may still
+     * contain literal dots and are looked up directly in `controls`.
      */
     private wireFormControl(): void {
         const formGroup = this.formGroup();
@@ -915,6 +945,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
             this._wiredControlName = undefined;
             this._wiredAllowExistingControls = undefined;
             this._wiredBlocker = undefined;
+            this.clearBlockerWatcher();
             return;
         }
 
@@ -942,7 +973,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
 
         const parent = ensured.group;
         const key = path[path.length - 1];
-        const existing = parent.get(key);
+        const existing = this.getLiteralControl(parent, key);
 
         if (existing) {
             if (this.formControlPolicy()?.allowExistingControls !== true) {
@@ -967,7 +998,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
             const control = new FormControl(this.getModelPropertyValue(this.getViewModelValue(), name, null));
 
             try {
-                // Add a control to this group. `key` never contains a dot.
+                // Add the control using the literal final path segment.
                 parent.addControl(key, control);
                 this._formControl = control;
                 this._ownsFormControl = true;
@@ -985,6 +1016,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         this._wiredControlName = name;
         this._wiredAllowExistingControls = this.formControlPolicy()?.allowExistingControls === true;
         this._wiredBlocker = undefined;
+        this.clearBlockerWatcher();
         this._disabledBeforeManagement = this._formControl.disabled;
         this._lastSyncedControlValue = this._formControl.value;
         this._hasSyncedControlValue = true;
@@ -1015,6 +1047,11 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         this._wiredBlocker = blockerPath && blockerControl
             ? { path: blockerPath, control: blockerControl }
             : undefined;
+        if (this._wiredBlocker) {
+            this.watchBlockerChanges(formGroup);
+        } else {
+            this.clearBlockerWatcher();
+        }
     }
 
     /**
@@ -1027,7 +1064,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         let current = root;
 
         for (const [index, segment] of segments.entries()) {
-            const existing = current.get(segment);
+            const existing = this.getLiteralControl(current, segment);
 
             if (existing == null) {
                 const group = new FormGroup({});
@@ -1237,7 +1274,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
             let remove = false;
 
             try {
-                remove = entry.parent.get(entry.key) === entry.group
+                remove = this.getLiteralControl(entry.parent, entry.key) === entry.group
                     && Object.keys(entry.group.controls).length === 0;
                 if (remove) {
                     entry.parent.removeControl(entry.key);
@@ -2034,6 +2071,13 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
 
         const currentNames = attributes && typeof attributes === 'object' ? Object.keys(attributes) : [];
 
+        const removeAppliedAttribute = (attributeName: string): void => {
+            if (this._appliedAttributes.has(attributeName)) {
+                this._renderer.removeAttribute(element, attributeName);
+                this._appliedAttributes.delete(attributeName);
+            }
+        };
+
         // Remove attributes that were applied previously but are now absent.
         for (const attributeName of Array.from(this._appliedAttributes)) {
             if (!currentNames.includes(attributeName) || !this.isAllowedAttribute(attributeName)) {
@@ -2061,10 +2105,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
                 // Remove a value applied by an earlier configuration instead of
                 // leaving it stale.
                 if (this.isUnresolvedExpression(rawValue, value)) {
-                    if (this._appliedAttributes.has(attributeName)) {
-                        this._renderer.removeAttribute(element, attributeName);
-                        this._appliedAttributes.delete(attributeName);
-                    }
+                    removeAppliedAttribute(attributeName);
                     continue;
                 }
 
@@ -2086,6 +2127,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
                 const stringValue = this.attributeValueToString(value);
 
                 if (stringValue === undefined) {
+                    removeAppliedAttribute(attributeName);
                     continue;
                 }
 
@@ -2097,6 +2139,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
 
                 if (URL_ATTRIBUTES.has(lower) && !this.isSafeUrl(stringValue)) {
                     this.logWarning(`Unsafe URL for attribute "${attributeName}" was ignored.`);
+                    removeAppliedAttribute(attributeName);
                     continue;
                 }
 
@@ -2107,6 +2150,11 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
                 this._appliedAttributes.add(attributeName);
             } catch (error) {
                 this.logError(`Error setting dynamic attribute "${attributeName}".`, error);
+                try {
+                    removeAppliedAttribute(attributeName);
+                } catch {
+                    // Ignore cleanup errors during error handling.
+                }
             }
         }
     }
@@ -2402,7 +2450,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         // Only owned controls are removed; pre-existing controls are left intact.
         if (this._ownsFormControl && this._formControl && this._formControlContainer && this._formControlKey) {
             try {
-                if (this._formControlContainer.get(this._formControlKey) === this._formControl) {
+                if (this.getLiteralControl(this._formControlContainer, this._formControlKey) === this._formControl) {
                     this._formControlContainer.removeControl(this._formControlKey);
                 }
             } catch (e) {
@@ -2424,6 +2472,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         this._wiredControlName = undefined;
         this._wiredAllowExistingControls = undefined;
         this._wiredBlocker = undefined;
+        this.clearBlockerWatcher();
         this._hasSyncedControlValue = false;
         this._lastSyncedControlValue = undefined;
         this._managedValidatorFns = [];

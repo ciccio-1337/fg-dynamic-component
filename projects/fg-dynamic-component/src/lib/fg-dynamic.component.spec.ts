@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Input, Output, Type, forwardRef, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, EventEmitter, Input, Output, Type, forwardRef, output, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { AbstractControl, ControlValueAccessor, FormControl, FormGroup, NG_VALUE_ACCESSOR, ReactiveFormsModule } from '@angular/forms';
@@ -136,6 +136,28 @@ class TestCvaComponent implements ControlValueAccessor {
     this._onChange(value);
     this._onTouched();
   }
+}
+
+@Component({
+  selector: 'test-onpush-host',
+  standalone: true,
+  imports: [FGDynamicComponent, ReactiveFormsModule],
+  template: `
+    <fg-dynamic
+      [configuration]="configuration"
+      [viewModel]="viewModel"
+      [formGroup]="formGroup"
+    />
+  `,
+  changeDetection: ChangeDetectionStrategy.OnPush
+})
+class TestOnPushHostComponent {
+  configuration: IFGDynamicItem = {
+    type: TestSimpleComponent,
+    attributes: { name: 'name' }
+  };
+  viewModel = { name: 'host' };
+  formGroup = new FormGroup({ name: new FormControl('host') });
 }
 
 class TestMarker {
@@ -746,6 +768,54 @@ describe('FGDynamicComponent', () => {
     fixture.destroy();
     expect(formGroup.get('data.firstName')).toBeNull();
     expect(formGroup.get('data')).toBeNull();
+  });
+
+  it('should support quoted form control segments containing dots', async () => {
+    const formGroup = new FormGroup({});
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { a: { 'b.c': 'initial' } });
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { name: "a['b.c']" }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const group = formGroup.controls['a'];
+    expect(group).toBeInstanceOf(FormGroup);
+    const control = (group as FormGroup).controls['b.c'];
+    expect(control).toBeInstanceOf(FormControl);
+    expect(control.value).toBe('initial');
+
+    control.setValue('updated');
+    await settle(fixture);
+    expect((component.viewModel() as any).a['b.c']).toBe('updated');
+
+    fixture.destroy();
+    expect(formGroup.controls['a']).toBeUndefined();
+  });
+
+  it('should reuse and preserve a pre-existing dotted bracket control', async () => {
+    const existing = new FormControl('pre-existing');
+    const nested = new FormGroup({ 'b.c': existing });
+    const formGroup = new FormGroup({ a: nested });
+
+    fixture.componentRef.setInput('formControlPolicy', { allowExistingControls: true });
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('viewModel', { a: { 'b.c': 'pre-existing' } });
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { name: "a['b.c']" }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    expect((formGroup.controls['a'] as FormGroup).controls['b.c']).toBe(existing);
+    existing.setValue('changed');
+    await settle(fixture);
+    expect((component.viewModel() as any).a['b.c']).toBe('changed');
+
+    fixture.destroy();
+    expect(formGroup.controls['a']).toBe(nested);
+    expect(nested.controls['b.c']).toBe(existing);
   });
 
   it('should not remove a pre-existing dotted control on cleanup', async () => {
@@ -1367,6 +1437,40 @@ describe('FGDynamicComponent', () => {
     expect(host.getAttribute('title')).toBeNull();
   });
 
+  it('should remove a previously applied attribute when its value becomes rejected', async () => {
+    const longValue = 'x'.repeat(8192);
+    fixture.componentRef.setInput('viewModel', {
+      url: '/safe',
+      title: 'title',
+      long: longValue
+    });
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: {
+        href: '$vm().url',
+        title: '$vm().title',
+        'data-long': '$vm().long'
+      }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const host: HTMLElement = fixture.nativeElement.querySelector('test-simple');
+    expect(host.getAttribute('href')).toBe('/safe');
+    expect(host.getAttribute('title')).toBe('title');
+    expect(host.getAttribute('data-long')).toBe(longValue);
+
+    fixture.componentRef.setInput('viewModel', {
+      url: 'javascript:alert(1)',
+      title: { bad: true },
+      long: 'x'.repeat(8193)
+    });
+    await settle(fixture);
+
+    expect(host.getAttribute('href')).toBeNull();
+    expect(host.getAttribute('title')).toBeNull();
+    expect(host.getAttribute('data-long')).toBeNull();
+  });
+
   it('should re-enable a control when the disabled key is deleted', async () => {
     const formGroup = new FormGroup({});
     fixture.componentRef.setInput('formGroup', formGroup);
@@ -1823,5 +1927,31 @@ describe('FGDynamicComponent', () => {
 
     expect((component as any)._formControl).toBe(existing);
     expect(formGroup.get('shared')).toBe(existing);
+  });
+});
+
+describe('FGDynamicComponent with an OnPush host', () => {
+  let hostFixture: ComponentFixture<TestOnPushHostComponent>;
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [TestOnPushHostComponent]
+    }).compileComponents();
+
+    hostFixture = TestBed.createComponent(TestOnPushHostComponent);
+  });
+
+  it('should retry rejected wiring after the blocker is removed without an input change', async () => {
+    await settle(hostFixture);
+    const host = hostFixture.componentInstance;
+    expect(host.formGroup.get('name')).toBeInstanceOf(FormControl);
+    expect(host.formGroup.get('name')?.value).toBe('host');
+
+    host.formGroup.removeControl('name');
+    await settle(hostFixture);
+
+    const control = host.formGroup.get('name');
+    expect(control).toBeInstanceOf(FormControl);
+    expect(control?.value).toBe('host');
   });
 });

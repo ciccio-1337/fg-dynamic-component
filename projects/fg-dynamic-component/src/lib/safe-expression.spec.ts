@@ -221,6 +221,28 @@ describe('evaluateSafeExpression', () => {
       .toThrow(FGDynamicExpressionError);
   });
 
+  it('should bound replace callback output before allocating', () => {
+    const variables = {
+      $vm: () => ({
+        text: 'x'.repeat(2000),
+        long: 'y'.repeat(100001)
+      })
+    };
+
+    // The callback runs for every match, so a large per-match result must be
+    // rejected while accumulating rather than after replaceAll has allocated.
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll("x", () => "y".repeat(10000))', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replace("x", () => $vm().long)', variables))
+      .toThrow(FGDynamicExpressionError);
+
+    // Non-growing callback replacements still work.
+    expect(evaluateSafeExpression('$vm().text.replace("x", () => "y")', variables))
+      .toBe('y' + 'x'.repeat(1999));
+    expect(evaluateSafeExpression('$vm().text.replaceAll("x", () => "y")', variables))
+      .toBe('y'.repeat(2000));
+  });
+
   it('should block custom coercion hooks invoked by native methods', () => {
     let called = false;
     const value = {
@@ -243,6 +265,56 @@ describe('evaluateSafeExpression', () => {
     expect(called).toBe(false);
   });
 
+  it('should block custom coercion hooks defined on arrays', () => {
+    let toStringCalled = false;
+    const withToString = ['a'] as any;
+    withToString.toString = (): string => {
+      toStringCalled = true;
+      return 'leaked';
+    };
+
+    let toPrimitiveCalled = false;
+    const withToPrimitive = ['b'] as any;
+    withToPrimitive[Symbol.toPrimitive] = (): string => {
+      toPrimitiveCalled = true;
+      return 'leaked';
+    };
+
+    expect(() => evaluateSafeExpression('$vm.items.join("")', { $vm: { items: [withToString] } }))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm.items.join("")', { $vm: { items: [withToPrimitive] } }))
+      .toThrow(FGDynamicExpressionError);
+    expect(toStringCalled).toBe(false);
+    expect(toPrimitiveCalled).toBe(false);
+  });
+
+  it('should block custom Symbol.isConcatSpreadable hooks on concat receivers and arguments', () => {
+    let receiverCalled = false;
+    const receiver = ['a'] as any;
+    Object.defineProperty(receiver, Symbol.isConcatSpreadable, {
+      get(): boolean {
+        receiverCalled = true;
+        return true;
+      }
+    });
+
+    let argumentCalled = false;
+    const argument = ['b'] as any;
+    Object.defineProperty(argument, Symbol.isConcatSpreadable, {
+      get(): boolean {
+        argumentCalled = true;
+        return true;
+      }
+    });
+
+    expect(() => evaluateSafeExpression('$vm.receiver.concat("x")', { $vm: { receiver } }))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm.list.concat($vm.argument)', { $vm: { list: [], argument } }))
+      .toThrow(FGDynamicExpressionError);
+    expect(receiverCalled).toBe(false);
+    expect(argumentCalled).toBe(false);
+  });
+
   it('should block custom coercion hooks returned by replace callbacks', () => {
     let called = false;
     const value = {
@@ -259,6 +331,22 @@ describe('evaluateSafeExpression', () => {
       .toThrow(FGDynamicExpressionError);
     expect(called).toBe(false);
     expect(evaluateSafeExpression('$vm().text.replace("x", () => "y")', variables)).toBe('y');
+  });
+
+  it('should block custom array coercion hooks returned by replace callbacks', () => {
+    let called = false;
+    const value = ['a'] as any;
+    value.toString = (): string => {
+      called = true;
+      return 'leaked';
+    };
+    const variables = { $vm: () => ({ text: 'x', value }) };
+
+    expect(() => evaluateSafeExpression('$vm().text.replace("x", () => $vm().value)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll("x", () => $vm().value)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(called).toBe(false);
   });
 
   it('should block host objects returned by replace callbacks', () => {

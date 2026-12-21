@@ -332,7 +332,16 @@ function assertSafeCoercion(
     }
 
     if (fn === Array.prototype.join || fn === Array.prototype.toString) {
+        if (fn === Array.prototype.toString) {
+            assertSafeJoinMethod(thisArg, options);
+        }
         forEachArrayElement(thisArg, (value: unknown): void => assertSafeCoercionValue(value, options, false));
+        return;
+    }
+    if (fn === Array.prototype.concat) {
+        // `concat` reads the receiver's Symbol.isConcatSpreadable hook (and any
+        // overridden coercion hooks) before spreading it.
+        assertSafeCoercionHooks(thisArg, options, false);
         return;
     }
     if (fn === Array.prototype.toLocaleString) {
@@ -370,21 +379,12 @@ function forEachArrayElement(value: unknown, callback: (element: unknown) => voi
     }
 }
 
-function assertSafeCoercionValue(value: unknown, options: FGDynamicExpressionOptions | undefined, locale: boolean, depth = 0): void {
+function assertSafeCoercionHooks(
+    value: unknown,
+    options: FGDynamicExpressionOptions | undefined,
+    locale: boolean
+): void {
     if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
-        return;
-    }
-    if (depth > 16) {
-        fail('Coercion chain is nested too deeply.');
-    }
-    if (Array.isArray(value)) {
-        forEachArrayElement(value, (element: unknown): void => assertSafeCoercionValue(element, options, locale, depth + 1));
-        return;
-    }
-
-    // Interpreter arrows and allowlisted built-ins stringify natively. A custom
-    // host function must still be rejected below, so its source cannot leak.
-    if (typeof value === 'function' && (isInterpreterFunction(value) || isNativeFunction(value))) {
         return;
     }
 
@@ -411,6 +411,51 @@ function assertSafeCoercionValue(value: unknown, options: FGDynamicExpressionOpt
             continue;
         }
         fail('Calling custom methods is not allowed.');
+    }
+}
+
+function assertSafeJoinMethod(receiver: unknown, options?: FGDynamicExpressionOptions): void {
+    if (receiver == null || (typeof receiver !== 'object' && typeof receiver !== 'function')) {
+        return;
+    }
+
+    const descriptor = findPropertyDescriptor(receiver as object, 'join');
+    if (!descriptor) {
+        return;
+    }
+    if (!('value' in descriptor)) {
+        fail('Access to accessor properties is not allowed.');
+    }
+
+    const join = descriptor.value;
+    if (typeof join === 'function'
+        && !isNativeFunction(join)
+        && !isInterpreterFunction(join)
+        && !isMethodNameAllowed('join', options)) {
+        fail('Calling custom methods is not allowed.');
+    }
+}
+
+function assertSafeCoercionValue(value: unknown, options: FGDynamicExpressionOptions | undefined, locale: boolean, depth = 0): void {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return;
+    }
+    if (depth > 16) {
+        fail('Coercion chain is nested too deeply.');
+    }
+
+    // Interpreter arrows and allowlisted built-ins stringify natively. A custom
+    // host function must still be rejected below, so its source cannot leak.
+    if (typeof value === 'function' && (isInterpreterFunction(value) || isNativeFunction(value))) {
+        return;
+    }
+
+    // Check hooks defined on the value itself before recursing into arrays.
+    // Arrays may carry their own `toString`/`Symbol.toPrimitive`/spread hooks.
+    assertSafeCoercionHooks(value, options, locale);
+
+    if (Array.isArray(value)) {
+        forEachArrayElement(value, (element: unknown): void => assertSafeCoercionValue(element, options, locale, depth + 1));
     }
 }
 
@@ -1710,15 +1755,28 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
 
                 // `replace`/`replaceAll` coerce the callback's return value.
                 // Validate that value before the native method can invoke a
-                // custom `toString`/`valueOf`/`Symbol.toPrimitive` hook.
+                // custom `toString`/`valueOf`/`Symbol.toPrimitive` hook, and
+                // bound the accumulated output so a callback cannot allocate an
+                // oversized result before the post-call length check.
                 if ((fn === String.prototype.replace || fn === String.prototype.replaceAll)
                     && typeof args[1] === 'function') {
                     const replacement = args[1] as (...callbackArgs: unknown[]) => unknown;
+                    let projectedLength = typeof thisArg === 'string' ? thisArg.length : 0;
                     args[1] = (...callbackArgs: unknown[]): unknown => {
                         const value = replacement(...callbackArgs);
                         assertSafeValueDeep(value);
                         assertSafeCoercionValue(value, options, false);
-                        return value;
+                        if (typeof value === 'symbol') {
+                            return value;
+                        }
+                        const text = typeof value === 'string' ? value : String(value);
+                        const match = callbackArgs[0];
+                        const matchLength = typeof match === 'string' ? match.length : 0;
+                        projectedLength += text.length - matchLength;
+                        if (projectedLength > MAX_STRING_LENGTH) {
+                            return fail('String replacement is too large.');
+                        }
+                        return text;
                     };
                 }
                 if (fn === Array.prototype.join && Array.isArray(thisArg)) {
