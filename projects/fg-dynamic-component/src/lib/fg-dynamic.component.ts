@@ -1236,7 +1236,17 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         if (Array.isArray(left) !== Array.isArray(right)) {
             return false;
         }
-        if (Object.getPrototypeOf(left) !== Object.getPrototypeOf(right)) {
+        const leftPrototype = Object.getPrototypeOf(left);
+        if (leftPrototype !== Object.getPrototypeOf(right)) {
+            return false;
+        }
+        if (Array.isArray(left)) {
+            if ((left as unknown[]).length !== (right as unknown[]).length) {
+                return false;
+            }
+        } else if (leftPrototype !== Object.prototype && leftPrototype !== null) {
+            // Distinct Date/Map/Set/class instances carry state outside
+            // enumerable own keys, so they are only equal by identity.
             return false;
         }
 
@@ -2112,6 +2122,12 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
                 const lower = attributeName.toLowerCase();
 
                 if (BOOLEAN_ATTRIBUTES.has(lower)) {
+                    if (!this.isPrimitiveAttributeValue(value)) {
+                        this.logWarning('Non-primitive attribute values are ignored.');
+                        this._renderer.removeAttribute(element, attributeName);
+                        this._appliedAttributes.delete(attributeName);
+                        continue;
+                    }
                     if (!this.toBoolean(value)) {
                         this._renderer.removeAttribute(element, attributeName);
                         this._appliedAttributes.delete(attributeName);
@@ -2186,6 +2202,14 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
         return ALLOWED_ATTRIBUTES.has(lower);
     }
 
+    private isPrimitiveAttributeValue(value: unknown): boolean {
+        if (value == null) {
+            return true;
+        }
+        const type = typeof value;
+        return type === 'string' || type === 'number' || type === 'boolean' || type === 'bigint';
+    }
+
     /**
      * Returns `undefined` to skip the attribute entirely, `null` to remove it,
      * or a safe string value.
@@ -2195,9 +2219,7 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
             return null;
         }
 
-        const type = typeof value;
-
-        if (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'bigint') {
+        if (!this.isPrimitiveAttributeValue(value)) {
             this.logWarning('Non-primitive attribute values are ignored.');
             return undefined;
         }
@@ -2354,8 +2376,8 @@ export class FGDynamicComponent implements OnChanges, DoCheck, OnDestroy {
                 $vm.update = (updateFn: (current: unknown) => unknown): void => {
                     this.viewModel.update(updateFn);
                 };
-                allowedMethods.push('set');
-                allowedMethods.push('update');
+                allowedMethods.push({ name: 'set', on: $vm });
+                allowedMethods.push({ name: 'update', on: $vm });
             }
 
             return evaluateSafeExpression(value, {

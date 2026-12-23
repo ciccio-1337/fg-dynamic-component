@@ -287,6 +287,290 @@ const CALLBACK_NATIVE_METHODS: ReadonlySet<Function> = new Set<Function>([
     String.prototype.replaceAll
 ]);
 
+/** Native array methods that read the receiver's `length` and indexed elements. */
+const ARRAY_NATIVE_METHODS: ReadonlySet<Function> = new Set<Function>([
+    Array.prototype.at,
+    Array.prototype.concat,
+    Array.prototype.entries,
+    Array.prototype.every,
+    Array.prototype.filter,
+    Array.prototype.find,
+    Array.prototype.findIndex,
+    Array.prototype.flat,
+    Array.prototype.flatMap,
+    Array.prototype.forEach,
+    Array.prototype.includes,
+    Array.prototype.indexOf,
+    Array.prototype.join,
+    Array.prototype.keys,
+    Array.prototype.lastIndexOf,
+    Array.prototype.map,
+    Array.prototype.reduce,
+    Array.prototype.reduceRight,
+    Array.prototype.slice,
+    Array.prototype.some,
+    Array.prototype.toLocaleString,
+    Array.prototype.toString,
+    Array.prototype.values
+]);
+
+const REGEXP_PROTOCOL_REPLACE: Function = RegExp.prototype[Symbol.replace];
+const REGEXP_PROTOCOL_SPLIT: Function = RegExp.prototype[Symbol.split];
+const REGEXP_PROTOCOL_MATCH: Function = RegExp.prototype[Symbol.match];
+const REGEXP_EXEC: Function = RegExp.prototype.exec;
+
+/** Detects a genuine `RegExp` by its internal slot, without reading properties. */
+function isNativeRegExp(value: unknown): boolean {
+    if (value == null || typeof value !== 'object') {
+        return false;
+    }
+
+    try {
+        const sourceGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get;
+        if (!sourceGetter) {
+            return false;
+        }
+        sourceGetter.call(value);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Rejects RegExp objects whose protocol methods, `exec` or own properties were
+ * overridden, so native string methods cannot invoke host code through them.
+ */
+function assertSafeRegExpObject(value: unknown): void {
+    if (!isNativeRegExp(value) || Object.getPrototypeOf(value as object) !== RegExp.prototype) {
+        fail('Unsupported regular expression value.');
+    }
+
+    for (const key of Reflect.ownKeys(value as object)) {
+        const descriptor = Object.getOwnPropertyDescriptor(value as object, key);
+        if (!descriptor) {
+            continue;
+        }
+        if (!('value' in descriptor)) {
+            fail('Access to accessor properties is not allowed.');
+        }
+
+        const propertyValue = descriptor.value;
+        if (key === 'lastIndex' && typeof propertyValue === 'number') {
+            continue;
+        }
+        if (key === 'exec' && propertyValue === REGEXP_EXEC) {
+            continue;
+        }
+        if (key === Symbol.replace && propertyValue === REGEXP_PROTOCOL_REPLACE) {
+            continue;
+        }
+        if (key === Symbol.split && propertyValue === REGEXP_PROTOCOL_SPLIT) {
+            continue;
+        }
+        if (key === Symbol.match && propertyValue === REGEXP_PROTOCOL_MATCH) {
+            continue;
+        }
+        if (typeof propertyValue === 'object' || typeof propertyValue === 'function') {
+            fail('Unsafe regular expression property.');
+        }
+    }
+}
+
+/**
+ * Validates a protocol lookup (`Symbol.replace`/`Symbol.split`) without
+ * invoking getters. Only the matching native `RegExp` protocol method is
+ * accepted; custom hooks require explicit method access elsewhere.
+ */
+function assertSafeSymbolHookArgument(value: unknown, hookSymbol: symbol, nativeHook: Function): void {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return;
+    }
+
+    const descriptor = findPropertyDescriptor(value as object, hookSymbol);
+    if (!descriptor) {
+        return;
+    }
+    if (!('value' in descriptor)) {
+        fail('Access to accessor properties is not allowed.');
+    }
+
+    const hook = descriptor.value;
+    if (hook == null) {
+        return;
+    }
+    if (typeof hook !== 'function' || hook !== nativeHook) {
+        fail('Calling custom methods is not allowed.');
+    }
+    assertSafeRegExpObject(value);
+}
+
+/** Rejects accessor `Symbol.match` hooks read by `includes`/`startsWith`/`endsWith`. */
+function assertSafeMatchLookup(value: unknown): void {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return;
+    }
+
+    const descriptor = findPropertyDescriptor(value as object, Symbol.match);
+    if (!descriptor) {
+        return;
+    }
+    if (!('value' in descriptor)) {
+        fail('Access to accessor properties is not allowed.');
+    }
+    if (descriptor.value) {
+        fail('Calling custom methods is not allowed.');
+    }
+}
+
+/**
+ * Validates an array-like receiver before a native array method reads its
+ * `length` and indexed elements. Accessors are rejected without invoking them,
+ * and oversized lengths are rejected before allocation.
+ */
+function assertSafeArrayLike(value: unknown): number {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        if (typeof value === 'string') {
+            if (value.length > MAX_SAFE_VALUE_NODES) {
+                fail('Value is too large.');
+            }
+            return value.length;
+        }
+        return 0;
+    }
+
+    const lengthDescriptor = findPropertyDescriptor(value as object, 'length');
+    if (!lengthDescriptor) {
+        return 0;
+    }
+    if (!('value' in lengthDescriptor)) {
+        fail('Access to accessor properties is not allowed.');
+    }
+
+    const rawLength = lengthDescriptor.value;
+    if (typeof rawLength !== 'number' || !Number.isFinite(rawLength) || rawLength < 0
+        || rawLength > MAX_SAFE_VALUE_NODES || Math.floor(rawLength) !== rawLength) {
+        fail('Invalid or oversized array length.');
+    }
+
+    for (let index = 0; index < rawLength; index++) {
+        const descriptor = findPropertyDescriptor(value as object, index);
+        if (descriptor && !('value' in descriptor)) {
+            fail('Access to accessor properties is not allowed.');
+        }
+    }
+
+    return rawLength;
+}
+
+function isConcatSpreadableValue(value: unknown): boolean {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return false;
+    }
+
+    const descriptor = findPropertyDescriptor(value as object, Symbol.isConcatSpreadable);
+    if (descriptor) {
+        if (!('value' in descriptor)) {
+            fail('Access to accessor properties is not allowed.');
+        }
+        return Boolean(descriptor.value);
+    }
+    return Array.isArray(value);
+}
+
+function assertSafeConcatLength(thisArg: unknown, args: readonly unknown[]): void {
+    let total = 0;
+    const add = (length: number): void => {
+        total += length;
+        if (total > MAX_SAFE_VALUE_NODES) {
+            fail('Value is too large.');
+        }
+    };
+
+    if (isConcatSpreadableValue(thisArg)) {
+        add(assertSafeArrayLike(thisArg));
+    } else {
+        add(1);
+    }
+
+    for (const argument of args) {
+        if (isConcatSpreadableValue(argument)) {
+            add(assertSafeArrayLike(argument));
+        } else {
+            add(1);
+        }
+    }
+}
+
+/** Conservative conversion of `flat`/`flatMap` depth without invoking hooks. */
+function flatDepthFromArgument(value: unknown): number {
+    if (value === undefined) {
+        return 1;
+    }
+    if (typeof value === 'number') {
+        if (Number.isNaN(value) || value <= 0) {
+            return 0;
+        }
+        return value === Infinity ? Infinity : Math.floor(value);
+    }
+    if (typeof value === 'string') {
+        if (value.trim() === '') {
+            return 0;
+        }
+        const numeric = Number(value);
+        if (Number.isFinite(numeric)) {
+            return numeric <= 0 ? 0 : Math.floor(numeric);
+        }
+    }
+    return Infinity;
+}
+
+/**
+ * Counts the elements produced by flattening an array-like value and validates
+ * nested arrays before the native method allocates the result.
+ */
+function countFlattenedElements(value: unknown, depth: number, active: Set<object>): number {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        if (typeof value === 'string' && depth > 0) {
+            return value.length;
+        }
+        return depth > 0 ? 0 : 1;
+    }
+
+    const object = value as object;
+    if (active.has(object)) {
+        fail('Cyclic arrays are not allowed.');
+    }
+    active.add(object);
+
+    try {
+        const length = assertSafeArrayLike(object);
+        if (depth <= 0) {
+            return length;
+        }
+
+        let count = 0;
+        for (let index = 0; index < length; index++) {
+            const descriptor = findPropertyDescriptor(object, index);
+            if (!descriptor) {
+                continue;
+            }
+            const element = descriptor.value;
+            if (Array.isArray(element)) {
+                count += countFlattenedElements(element, depth === Infinity ? Infinity : depth - 1, active);
+            } else {
+                count++;
+            }
+            if (count > MAX_SAFE_VALUE_NODES) {
+                fail('Value is too large.');
+            }
+        }
+        return count;
+    } finally {
+        active.delete(object);
+    }
+}
+
 /**
  * Prevents a custom function from being smuggled into a native higher-order
  * method as an argument, which would bypass the callee method policy.
@@ -331,6 +615,16 @@ function assertSafeCoercion(
         assertSafeCoercionValue(argument, options, false);
     }
 
+    if (fn === String.prototype.replace || fn === String.prototype.replaceAll) {
+        assertSafeSymbolHookArgument(args[0], Symbol.replace, REGEXP_PROTOCOL_REPLACE);
+    }
+    if (fn === String.prototype.split) {
+        assertSafeSymbolHookArgument(args[0], Symbol.split, REGEXP_PROTOCOL_SPLIT);
+    }
+    if (fn === String.prototype.includes || fn === String.prototype.startsWith || fn === String.prototype.endsWith) {
+        assertSafeMatchLookup(args[0]);
+    }
+
     if (fn === Array.prototype.join || fn === Array.prototype.toString) {
         if (fn === Array.prototype.toString) {
             assertSafeJoinMethod(thisArg, options);
@@ -353,22 +647,55 @@ function assertSafeCoercion(
     }
 }
 
-function forEachArrayElement(value: unknown, callback: (element: unknown) => void): void {
-    if (value == null || typeof value !== 'object') {
+/**
+ * Validates array-like receivers and arrays consumed by native array methods
+ * before invocation, rejecting accessors and bounding intermediate results.
+ */
+function assertSafeArrayMethodCall(fn: Function, thisArg: unknown, args: readonly unknown[]): void {
+    if (!ARRAY_NATIVE_METHODS.has(fn)) {
         return;
     }
 
-    const lengthDescriptor = Object.getOwnPropertyDescriptor(value, 'length');
-    if (!lengthDescriptor || !('value' in lengthDescriptor) || typeof lengthDescriptor.value !== 'number') {
+    if (fn === Array.prototype.concat) {
+        assertSafeConcatLength(thisArg, args);
         return;
     }
-    if (lengthDescriptor.value > MAX_STRING_LENGTH) {
+
+    if (fn === Array.prototype.flat) {
+        const depth = flatDepthFromArgument(args[0]);
+        const count = countFlattenedElements(thisArg, depth, new Set<object>());
+        if (count > MAX_SAFE_VALUE_NODES) {
+            fail('Value is too large.');
+        }
+        return;
+    }
+
+    assertSafeArrayLike(thisArg);
+}
+
+function forEachArrayElement(value: unknown, callback: (element: unknown) => void): void {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+        return;
+    }
+
+    const lengthDescriptor = findPropertyDescriptor(value as object, 'length');
+    if (!lengthDescriptor) {
+        return;
+    }
+    if (!('value' in lengthDescriptor)) {
+        fail('Access to accessor properties is not allowed.');
+    }
+
+    const rawLength = lengthDescriptor.value;
+    if (typeof rawLength !== 'number' || !Number.isFinite(rawLength) || rawLength < 0
+        || rawLength > MAX_STRING_LENGTH || Math.floor(rawLength) !== rawLength) {
         fail('Array coercion is too large.');
     }
 
-    // Index access avoids invoking a custom iterator on an Array subclass.
-    for (let index = 0; index < lengthDescriptor.value; index++) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, index);
+    // Index access avoids invoking a custom iterator on an Array subclass, and
+    // inherited descriptors are checked as well so prototype getters are caught.
+    for (let index = 0; index < rawLength; index++) {
+        const descriptor = findPropertyDescriptor(value as object, index);
         if (!descriptor) {
             continue;
         }
@@ -1684,8 +2011,17 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
                 for (const argument of node.args) {
                     const value = normalizeOptional(evaluateNode(argument.value, environment, state, options));
                     if (argument.spread) {
-                        args.push(...spreadValues(value));
+                        const spread = spreadValues(value);
+                        if (args.length + spread.length > MAX_SAFE_VALUE_NODES) {
+                            return fail('Value is too large.');
+                        }
+                        for (const item of spread) {
+                            args.push(item);
+                        }
                     } else {
+                        if (args.length >= MAX_SAFE_VALUE_NODES) {
+                            return fail('Value is too large.');
+                        }
                         args.push(value);
                     }
                 }
@@ -1694,6 +2030,7 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
                 // launder custom functions past the callee policy.
                 assertSafeCallbackArguments(fn, args, options);
                 assertSafeCoercion(fn, thisArg, args, options);
+                assertSafeArrayMethodCall(fn, thisArg, args);
 
                 // Bound native string builders before they allocate.
                 if (fn === String.prototype.repeat) {
@@ -1779,6 +2116,23 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
                         return text;
                     };
                 }
+                if (fn === Array.prototype.flatMap && typeof args[0] === 'function') {
+                    const mapper = args[0] as (...callbackArgs: unknown[]) => unknown;
+                    const mapperThisArg = args[1];
+                    let projectedLength = 0;
+                    args[0] = (...callbackArgs: unknown[]): unknown => {
+                        const value = mapper.apply(mapperThisArg, callbackArgs);
+                        let added = 1;
+                        if (Array.isArray(value)) {
+                            added = assertSafeArrayLike(value);
+                        }
+                        projectedLength += added;
+                        if (projectedLength > MAX_SAFE_VALUE_NODES) {
+                            return fail('Value is too large.');
+                        }
+                        return value;
+                    };
+                }
                 if (fn === Array.prototype.join && Array.isArray(thisArg)) {
                     const separator = args[0];
                     if (separator === undefined || typeof separator === 'string') {
@@ -1822,6 +2176,9 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
 
                 if (typeof result === 'string' && result.length > MAX_STRING_LENGTH) {
                     return fail('Expression result is too large.');
+                }
+                if (Array.isArray(result) && result.length > MAX_SAFE_VALUE_NODES) {
+                    return fail('Value is too large.');
                 }
 
                 return assertSafeValue(result);
@@ -1895,8 +2252,17 @@ function evaluateNode(node: Node, environment: Map<string, unknown>, state: Eval
                 for (const element of node.elements) {
                     const value = normalizeOptional(evaluateNode(element.value, environment, state, options));
                     if (element.spread) {
-                        values.push(...spreadValues(value));
+                        const spread = spreadValues(value);
+                        if (values.length + spread.length > MAX_SAFE_VALUE_NODES) {
+                            return fail('Value is too large.');
+                        }
+                        for (const item of spread) {
+                            values.push(item);
+                        }
                     } else {
+                        if (values.length >= MAX_SAFE_VALUE_NODES) {
+                            return fail('Value is too large.');
+                        }
                         values.push(value);
                     }
                 }

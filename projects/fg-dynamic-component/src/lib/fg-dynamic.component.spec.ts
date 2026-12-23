@@ -1373,6 +1373,33 @@ describe('FGDynamicComponent', () => {
     expect(host.hasAttribute('checked')).toBe(true);
   });
 
+  it('should reject non-primitive boolean attributes and remove stale ones', async () => {
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { hidden: true }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const host: HTMLElement = fixture.nativeElement.querySelector('test-simple');
+    expect(host.hasAttribute('hidden')).toBe(true);
+
+    for (const value of [{}, [], (): string => 'leaked', Symbol('x')]) {
+      fixture.componentRef.setInput('configuration', {
+        type: TestSimpleComponent,
+        attributes: { hidden: value }
+      } as IFGDynamicItem);
+      await settle(fixture);
+      expect(host.hasAttribute('hidden')).toBe(false);
+    }
+
+    fixture.componentRef.setInput('configuration', {
+      type: TestSimpleComponent,
+      attributes: { disabled: [] }
+    } as IFGDynamicItem);
+    await settle(fixture);
+    expect(host.hasAttribute('disabled')).toBe(false);
+  });
+
   it('should evaluate boolean attributes from the view model', async () => {
     fixture.componentRef.setInput('viewModel', { hidden: false });
     fixture.componentRef.setInput('configuration', {
@@ -1575,6 +1602,23 @@ describe('FGDynamicComponent', () => {
     );
 
     expect((component.viewModel() as any).count).toBe(2);
+  });
+
+  it('should not grant custom view-model methods named set or update through allowViewModelMutation', () => {
+    const customSet = vi.fn(() => 'leaked');
+    const customUpdate = vi.fn(() => 'leaked');
+    const viewModel = { count: 1, set: customSet, update: customUpdate };
+
+    fixture.componentRef.setInput('expressionPolicy', { allowViewModelMutation: true });
+    fixture.componentRef.setInput('viewModel', viewModel);
+
+    expect((component as any).evaluateExpression('$vm().set(1)', viewModel)).toBeUndefined();
+    expect((component as any).evaluateExpression('$vm().update(() => 1)', viewModel)).toBeUndefined();
+    expect(customSet).not.toHaveBeenCalled();
+    expect(customUpdate).not.toHaveBeenCalled();
+
+    (component as any).evaluateExpression('$vm.set(2)', 1);
+    expect(component.viewModel()).toBe(2);
   });
 
   it('should reject overlapping alternation patterns', async () => {
@@ -1817,6 +1861,44 @@ describe('FGDynamicComponent', () => {
     await settle(fixture);
 
     expect(control.value).toBe('second');
+  });
+
+  it('should synchronize changed Date values into the control', async () => {
+    const formGroup = new FormGroup({});
+    fixture.componentRef.setInput('viewModel', { when: new Date(0) });
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('configuration', {
+      type: TestCvaComponent,
+      attributes: { name: 'when' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const control = formGroup.get('when') as unknown as FormControl;
+    expect((control.value as Date).getTime()).toBe(0);
+
+    fixture.componentRef.setInput('viewModel', { when: new Date(1000) });
+    await settle(fixture);
+
+    expect((control.value as Date).getTime()).toBe(1000);
+  });
+
+  it('should synchronize sparse array length changes into the control', async () => {
+    const formGroup = new FormGroup({});
+    fixture.componentRef.setInput('viewModel', { items: [] });
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('configuration', {
+      type: TestCvaComponent,
+      attributes: { name: 'items' }
+    } as IFGDynamicItem);
+    await settle(fixture);
+
+    const control = formGroup.get('items') as unknown as FormControl;
+    expect((control.value as unknown[]).length).toBe(0);
+
+    fixture.componentRef.setInput('viewModel', { items: new Array(3) });
+    await settle(fixture);
+
+    expect((control.value as unknown[]).length).toBe(3);
   });
 
   it('should not execute view-model getters when wiring a form control', async () => {

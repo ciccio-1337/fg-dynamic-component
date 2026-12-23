@@ -486,4 +486,173 @@ describe('evaluateSafeExpression', () => {
       .toThrow(FGDynamicExpressionError);
     expect(called).toBe(false);
   });
+
+  it('should block custom string protocol hooks and RegExp exec', () => {
+    let replaceCalled = false;
+    let splitCalled = false;
+    let matchCalled = false;
+    let replaceAccessorCalled = false;
+    let execCalled = false;
+
+    const replaceSearch = {
+      [Symbol.replace](): string {
+        replaceCalled = true;
+        return 'leaked';
+      }
+    };
+    const splitSeparator = {
+      [Symbol.split](): string[] {
+        splitCalled = true;
+        return ['leaked'];
+      }
+    };
+    const matchSearch: any = {};
+    Object.defineProperty(matchSearch, Symbol.match, {
+      get(): boolean {
+        matchCalled = true;
+        return true;
+      }
+    });
+    const accessorSearch: any = {};
+    Object.defineProperty(accessorSearch, Symbol.replace, {
+      get(): Function {
+        replaceAccessorCalled = true;
+        return (): string => 'leaked';
+      }
+    });
+    const customExec = /a/;
+    customExec.exec = (): RegExpExecArray | null => {
+      execCalled = true;
+      return ['a'] as any;
+    };
+    const variables = {
+      $vm: () => ({
+        text: 'abc',
+        replaceSearch,
+        splitSeparator,
+        matchSearch,
+        accessorSearch,
+        customExec,
+        comma: /,/
+      })
+    };
+
+    expect(() => evaluateSafeExpression('$vm().text.replace($vm().replaceSearch, "x")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll($vm().replaceSearch, "x")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replace($vm().accessorSearch, "x")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.split($vm().splitSeparator)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.includes($vm().matchSearch)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.startsWith($vm().matchSearch)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.endsWith($vm().matchSearch)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replace($vm().customExec, "x")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.replaceAll($vm().customExec, "x")', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().text.split($vm().customExec)', variables))
+      .toThrow(FGDynamicExpressionError);
+
+    expect(replaceCalled).toBe(false);
+    expect(splitCalled).toBe(false);
+    expect(matchCalled).toBe(false);
+    expect(replaceAccessorCalled).toBe(false);
+    expect(execCalled).toBe(false);
+
+    // Native RegExp protocol methods still work.
+    expect(evaluateSafeExpression('$vm().text.split($vm().comma)', {
+      $vm: () => ({ text: 'a,b', comma: /,/ })
+    })).toEqual(['a', 'b']);
+  });
+
+  it('should block array element accessors before native array methods run', () => {
+    let getterCalled = false;
+    const list: unknown[] = [1, 2];
+    Object.defineProperty(list, '0', {
+      get(): number {
+        getterCalled = true;
+        return 1;
+      },
+      enumerable: true,
+      configurable: true
+    });
+    const variables = { $vm: () => ({ list }) };
+    const expressions = [
+      '$vm().list.map(item => item)',
+      '$vm().list.filter(item => item)',
+      '$vm().list.slice()',
+      '$vm().list.concat()',
+      '$vm().list.includes(1)',
+      '$vm().list.reduce((total, item) => total + item, 0)',
+      '$vm().list.flatMap(item => [item])',
+      '$vm().list.at(0)'
+    ];
+
+    for (const expression of expressions) {
+      expect(() => evaluateSafeExpression(expression, variables)).toThrow(FGDynamicExpressionError);
+    }
+    expect(getterCalled).toBe(false);
+
+    let prototypeGetterCalled = false;
+    class PrototypeGetterArray extends Array<number> {}
+    Object.defineProperty(PrototypeGetterArray.prototype, '0', {
+      get(): number {
+        prototypeGetterCalled = true;
+        return 1;
+      }
+    });
+    const inherited = new PrototypeGetterArray(1);
+    expect(() => evaluateSafeExpression('$vm().list.map(item => item)', {
+      $vm: { list: inherited }
+    })).toThrow(FGDynamicExpressionError);
+    expect(prototypeGetterCalled).toBe(false);
+
+    let nestedGetterCalled = false;
+    const nested: unknown[] = [1];
+    Object.defineProperty(nested, '0', {
+      get(): number {
+        nestedGetterCalled = true;
+        return 1;
+      },
+      enumerable: true,
+      configurable: true
+    });
+    const nestedVariables = {
+      $vm: () => ({ outer: [nested], flatMapSource: [1, 2], nested })
+    };
+    expect(() => evaluateSafeExpression('$vm().outer.flat()', nestedVariables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression('$vm().flatMapSource.flatMap(() => $vm().nested)', nestedVariables))
+      .toThrow(FGDynamicExpressionError);
+    expect(nestedGetterCalled).toBe(false);
+  });
+
+  it('should bound intermediate array growth in concat, flatMap and spread arrays', () => {
+    const items = new Array(30).fill(1);
+    expect(() => evaluateSafeExpression('$vm().items.reduce((acc) => acc.concat(acc), [1])', {
+      $vm: () => ({ items })
+    })).toThrow(FGDynamicExpressionError);
+
+    const values = new Array(10).fill(1);
+    const big = new Array(20000).fill(0);
+    const variables = { $vm: () => ({ values, big }) };
+
+    expect(() => evaluateSafeExpression('$vm().values.flatMap(() => $vm().big)', variables))
+      .toThrow(FGDynamicExpressionError);
+    expect(() => evaluateSafeExpression(
+      '[...$vm().big, ...$vm().big, ...$vm().big, ...$vm().big, ...$vm().big, ...$vm().big]',
+      variables
+    )).toThrow(FGDynamicExpressionError);
+
+    // Bounded flatMap/concat/slice calls still work.
+    expect(evaluateSafeExpression('$vm().values.flatMap(item => [item, item])', variables))
+      .toHaveLength(20);
+    expect(evaluateSafeExpression('$vm().values.slice(0, 2).concat([3])', variables))
+      .toHaveLength(3);
+  });
 });
