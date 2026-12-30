@@ -1,6 +1,6 @@
 {
   "name": "fg-dynamic-component",
-  "version": "5.0.5",
+  "version": "5.1.0",
   "private": true,
   "scripts": {
     "build": "ng build",
@@ -32,6 +32,9 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "vite": "8.3.5"
+    "vite": "8.3.8",
+    "http-proxy-middleware": "4.2.2",
+    "semver@^7.0.0": "7.8.6",
+    "terser": "5.51.3"
   }
 }

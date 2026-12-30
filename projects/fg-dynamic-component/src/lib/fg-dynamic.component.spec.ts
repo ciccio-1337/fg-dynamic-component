@@ -1,8 +1,11 @@
 import { ChangeDetectionStrategy, Component, EventEmitter, Input, Output, Type, forwardRef, output, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-import { AbstractControl, ControlValueAccessor, FormControl, FormGroup, NG_VALUE_ACCESSOR, ReactiveFormsModule } from '@angular/forms';
+import { AbstractControl, ControlValueAccessor, FormControl, FormGroup, NG_VALIDATORS, NG_VALUE_ACCESSOR, ReactiveFormsModule } from '@angular/forms';
 import { FGDynamicComponent, FGDynamicService, IFGDynamicItem } from './fg-dynamic.component';
+import { setModelPropertyValue } from './model-access';
+import { parsePath } from './model-path';
+import { isUnsafeRegex, maxPatternInputLength } from './pattern-safety';
 
 @Component({
   selector: 'test-simple',
@@ -597,8 +600,8 @@ describe('FGDynamicComponent', () => {
     expect(Object.prototype.hasOwnProperty.call(Object.prototype, 'polluted')).toBe(false);
     expect(formGroup.get('__proto__.polluted')).toBeNull();
 
-    (component as any).setModelPropertyValue({}, '__proto__.polluted', 'xss');
-    (component as any).setModelPropertyValue({}, 'constructor.prototype.polluted', 'xss');
+    setModelPropertyValue({}, '__proto__.polluted', 'xss');
+    setModelPropertyValue({}, 'constructor.prototype.polluted', 'xss');
     expect(({} as any).polluted).toBeUndefined();
   });
 
@@ -1654,16 +1657,21 @@ describe('FGDynamicComponent', () => {
   });
 
   it('should detect nested-quantifier regex bypasses', () => {
-    const isUnsafe = (component as any).isUnsafeRegex.bind(component);
+    expect(isUnsafeRegex('^(\\d+(?:\\d+)?)+$')).toBe(true);
+    expect(isUnsafeRegex('(a+)+$')).toBe(true);
+    expect(isUnsafeRegex('(a?)+$')).toBe(true);
+    expect(isUnsafeRegex('(a|aa)+$')).toBe(true);
+    expect(isUnsafeRegex('(\\d+){2,}$')).toBe(true);
+    expect(isUnsafeRegex('^\\d+$')).toBe(false);
+    expect(isUnsafeRegex('^(?:ab)+$')).toBe(false);
+    expect(isUnsafeRegex('(a+)?$')).toBe(false);
+  });
 
-    expect(isUnsafe('^(\\d+(?:\\d+)?)+$')).toBe(true);
-    expect(isUnsafe('(a+)+$')).toBe(true);
-    expect(isUnsafe('(a?)+$')).toBe(true);
-    expect(isUnsafe('(a|aa)+$')).toBe(true);
-    expect(isUnsafe('(\\d+){2,}$')).toBe(true);
-    expect(isUnsafe('^\\d+$')).toBe(false);
-    expect(isUnsafe('^(?:ab)+$')).toBe(false);
-    expect(isUnsafe('(a+)?$')).toBe(false);
+  it('should bound pattern inputs without returning an ambiguous zero result', () => {
+    expect(maxPatternInputLength('a*a*a')).toBe(1024);
+    expect(maxPatternInputLength('a*a*a*a*b')).toBe(100);
+    expect(maxPatternInputLength('^[a-z]+-[a-z]+-[a-z]+-[a-z]+-[a-z]+$')).toBe(0);
+    expect(maxPatternInputLength('^a?a?a?a?a?a?a?a?a?a?a?$')).toBe(0);
   });
 
   it('should clone global/sticky regex validators without stateful flags', async () => {
@@ -1688,15 +1696,33 @@ describe('FGDynamicComponent', () => {
 
   it('should preserve numeric-key objects when setting model paths', () => {
     const model: any = { a: { 0: { x: 1 } } };
-    (component as any).setModelPropertyValue(model, 'a.0.y', 2);
+    setModelPropertyValue(model, 'a.0.y', 2);
 
     expect(model.a[0].x).toBe(1);
     expect(model.a[0].y).toBe(2);
   });
 
-  it('should reject malformed bracket paths', () => {
-    const parsePath = (component as any).parsePath.bind(component);
+  it('should report whether a model write was applied', () => {
+    const accessorModel: Record<string, unknown> = {};
+    Object.defineProperty(accessorModel, 'value', {
+      enumerable: true,
+      configurable: true,
+      get(): string {
+        return 'read';
+      }
+    });
 
+    expect(setModelPropertyValue(accessorModel, 'value', 'write')).toBe(false);
+    expect(accessorModel['value']).toBe('read');
+
+    const target: any = {};
+    expect(setModelPropertyValue(target, 'a.b', 2)).toBe(true);
+    expect(target.a.b).toBe(2);
+    expect(setModelPropertyValue(null, 'a', 1)).toBe(false);
+    expect(setModelPropertyValue({}, 'a..b', 1)).toBe(false);
+  });
+
+  it('should reject malformed bracket paths', () => {
     expect(parsePath('a[0')).toBeNull();
     expect(parsePath('a.b[')).toBeNull();
     expect(parsePath('a..b')).toBeNull();
@@ -1715,6 +1741,17 @@ describe('FGDynamicComponent', () => {
     const host: HTMLElement = fixture.nativeElement.querySelector('test-with-ngcontent');
     expect(host).toBeTruthy();
     expect(host.querySelector('test-simple')).toBeTruthy();
+  });
+
+  it('should track projected item type identity without retaining strong references', () => {
+    const typeKey = (component as any).typeKey.bind(component);
+    const loaderA = () => Promise.resolve(TestSimpleComponent);
+    const loaderB = () => Promise.resolve(TestSimpleComponent);
+
+    expect((component as any)._typeIds).toBeInstanceOf(WeakMap);
+    expect(typeKey(loaderA)).not.toBe(typeKey(loaderB));
+    expect(typeKey(loaderA)).toBe(typeKey(loaderA));
+    expect(typeKey(null)).toBe('null');
   });
 
   it('should reject configurations nested too deeply', async () => {
@@ -1760,7 +1797,7 @@ describe('FGDynamicComponent', () => {
     const marker = new TestMarker('keep');
     const model: any = { marker };
 
-    (component as any).setModelPropertyValue(model, 'marker.label', 'changed');
+    setModelPropertyValue(model, 'marker.label', 'changed');
 
     expect(marker.label).toBe('keep');
   });
@@ -2002,12 +2039,12 @@ describe('FGDynamicComponent', () => {
     } as IFGDynamicItem);
     await settle(fixture);
 
-    expect((component as any)._formControl).toBeUndefined();
+    expect((component as any)._form.formControl).toBeUndefined();
 
     fixture.componentRef.setInput('formControlPolicy', { allowExistingControls: true });
     await settle(fixture);
 
-    expect((component as any)._formControl).toBe(existing);
+    expect((component as any)._form.formControl).toBe(existing);
     expect(formGroup.get('shared')).toBe(existing);
   });
 });
@@ -2035,5 +2072,172 @@ describe('FGDynamicComponent with an OnPush host', () => {
     const control = host.formGroup.get('name');
     expect(control).toBeInstanceOf(FormControl);
     expect(control?.value).toBe('host');
+  });
+});
+
+@Component({
+  selector: 'test-validating',
+  template: '',
+  providers: [
+    { provide: NG_VALUE_ACCESSOR, useExisting: forwardRef(() => TestValidatingComponent), multi: true },
+    { provide: NG_VALIDATORS, useExisting: forwardRef(() => TestValidatingComponent), multi: true }
+  ]
+})
+class TestValidatingComponent {
+  writeValue(): void {}
+  registerOnChange(): void {}
+  registerOnTouched(): void {}
+  validate() { return { alwaysInvalid: true }; }
+}
+
+describe('FGDynamicComponent validation fixes', () => {
+  async function render(configuration: IFGDynamicItem, formGroup = new FormGroup<any>({})) {
+    const fixture = TestBed.createComponent(FGDynamicComponent);
+    fixture.componentRef.setInput('configuration', configuration);
+    fixture.componentRef.setInput('viewModel', {});
+    fixture.componentRef.setInput('formGroup', formGroup);
+    for (let i = 0; i < 4; i++) {
+      fixture.detectChanges();
+      await fixture.whenStable();
+    }
+    return { fixture, formGroup };
+  }
+
+  const field = (attributes: Record<string, unknown>): IFGDynamicItem =>
+    ({ type: TestValidatingComponent, attributes: { name: 'x', ...attributes } });
+
+  it('accepts string values for validators', async () => {
+    const { formGroup } = await render(field({ required: 'true', minlength: '5' }));
+    const control = formGroup.get('x')!;
+    expect(control.hasError('required')).toBe(true);
+    control.setValue('abc');
+    expect(control.hasError('minlength')).toBe(true);
+  });
+
+  it('applies and removes the component NG_VALIDATORS', async () => {
+    const reused = new FormControl('');
+    const fixtureResult = await (async () => {
+      const fixture = TestBed.createComponent(FGDynamicComponent);
+      fixture.componentRef.setInput('formControlPolicy', { allowExistingControls: true });
+      fixture.componentRef.setInput('configuration', field({}));
+      fixture.componentRef.setInput('viewModel', {});
+      fixture.componentRef.setInput('formGroup', new FormGroup({ x: reused }));
+      fixture.detectChanges();
+      await fixture.whenStable();
+      return fixture;
+    })();
+    expect(reused.hasError('alwaysInvalid')).toBe(true);
+    fixtureResult.destroy();
+    expect(reused.valid).toBe(true);
+  });
+
+  it('bounds the input of patterns with many quantifiers', async () => {
+    const { formGroup } = await render(field({ pattern: 'a*a*a*a*b' }));
+    const control = formGroup.get('x')!;
+    const start = performance.now();
+    control.setValue('a'.repeat(1000));
+    expect(performance.now() - start).toBeLessThan(500);
+    expect(control.hasError('pattern')).toBe(true);
+  });
+
+  it('keeps ordinary patterns working', async () => {
+    const { formGroup } = await render(field({ pattern: '[^@]+@[^@]+\\.[a-z]{2,}' }));
+    const control = formGroup.get('x')!;
+    control.setValue('ada@example.com');
+    expect(control.hasError('pattern')).toBe(false);
+    control.setValue('ada');
+    expect(control.hasError('pattern')).toBe(true);
+  });
+
+  it('keeps enforcing patterns whose quantifiers exceed safety bounds', async () => {
+    const patterns = [
+      '^[a-z]+-[a-z]+-[a-z]+-[a-z]+-[a-z]+$',
+      '^a?a?a?a?a?a?a?a?a?a?a?$'
+    ];
+    for (const pattern of patterns) {
+      const { formGroup } = await render(field({ pattern }));
+      const control = formGroup.get('x')!;
+      control.setValue('b');
+      expect(control.hasError('pattern')).toBe(true);
+    }
+  });
+});
+
+describe('class instance view models', () => {
+  class Address { city = 'Rome'; }
+  class Person {
+    address = new Address();
+    name = 'Ada';
+    get upper() { return this.name.toUpperCase(); }
+  }
+
+  async function type(name: string, allowClassInstances: boolean, model: unknown = new Person()) {
+    const formGroup = new FormGroup<any>({});
+    const fixture = TestBed.createComponent(FGDynamicComponent);
+    fixture.componentRef.setInput('configuration', { type: TestSimpleComponent, attributes: { name } });
+    fixture.componentRef.setInput('viewModel', model);
+    fixture.componentRef.setInput('formGroup', formGroup);
+    fixture.componentRef.setInput('formControlPolicy', { allowClassInstances });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    formGroup.get(name)!.setValue('new');
+    return fixture.componentInstance.viewModel() as any;
+  }
+
+  it('leaves them untouched by default', async () => {
+    const model = new Person();
+    expect(await type('name', false, model)).toBe(model);
+    expect(model.name).toBe('Ada');
+  });
+
+  it('writes to a clone that keeps the class when enabled', async () => {
+    const model = new Person();
+    const result = await type('name', true, model);
+    expect(result).not.toBe(model);
+    expect(result).toBeInstanceOf(Person);
+    expect(result.upper).toBe('NEW');
+    expect(model.name).toBe('Ada');
+  });
+
+  it('writes nested instances', async () => {
+    const result = await type('address.city', true);
+    expect(result.address).toBeInstanceOf(Address);
+    expect(result.address.city).toBe('new');
+  });
+
+  it('never shadows class accessors', async () => {
+    const model = new Person();
+    const result = await type('upper', true, model);
+    expect(result).toBe(model);
+    expect(Object.hasOwn(result, 'upper')).toBe(false);
+  });
+
+  it('never writes into built-in objects', async () => {
+    const result = await type('data.size', true, { data: new Map() });
+    expect(Object.hasOwn(result.data, 'size')).toBe(false);
+  });
+
+  it('writes to a clone of a frozen class instance', async () => {
+    const model = Object.freeze(new Person());
+    const result = await type('name', true, model);
+    expect(result).not.toBe(model);
+    expect(result).toBeInstanceOf(Person);
+    expect(result.name).toBe('new');
+    expect(model.name).toBe('Ada');
+  });
+
+  it('does not invoke Symbol.toStringTag accessors on class instances', async () => {
+    let calls = 0;
+    class TaggedPerson extends Person {
+      get [Symbol.toStringTag](): string {
+        calls++;
+        return 'Person';
+      }
+    }
+    const model = new TaggedPerson();
+    const result = await type('name', true, model);
+    expect(calls).toBe(0);
+    expect(result).toBe(model);
+    expect(model.name).toBe('Ada');
   });
 });

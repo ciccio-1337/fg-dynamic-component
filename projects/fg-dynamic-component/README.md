@@ -7,6 +7,7 @@ Create an Angular standalone signals based dynamic components tree through a JSO
 
 | Angular | fg-dynamic-component | NPM package                   |
 | ------- | -------------------- | ----------------------------- |
+| 22.2.3  | 5.1.0                | `fg-dynamic-component@^5.1.0` |
 | 22.2.3  | 5.0.5                | `fg-dynamic-component@^5.0.5` |
 | 22.2.3  | 5.0.4                | `fg-dynamic-component@^5.0.4` |
 | 22.2.3  | 5.0.3                | `fg-dynamic-component@^5.0.3` |
@@ -352,6 +353,11 @@ class MyComponent {
 > or the evaluated control name rebinds the control automatically. A bind
 > rejected because of an existing control or group is retried on a later change
 > once that exact control/group is removed or replaced.
+
+> Form values are written back only into plain objects and arrays. Set
+> `[formControlPolicy]="{ allowClassInstances: true }"` to support simple class
+> instances: the model is cloned keeping its prototype, constructors do not run and
+> `#private` fields are not copied.
 
 ## Security
 
